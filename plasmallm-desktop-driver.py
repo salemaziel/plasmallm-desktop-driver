@@ -3278,7 +3278,7 @@ class PlasmallmDriverService(dbus.service.Object):
                         rw = int((nw / 1000.0) * screen_w)
                         rh = int((nh / 1000.0) * screen_h)
                         
-                        js_geom_assignment = f"w.geometry = {{ x: {rx}, y: {ry}, width: {rw}, height: {rh} }};"
+                        js_geom_assignment = f"w.frameGeometry = {{ x: {rx}, y: {ry}, width: {rw}, height: {rh} }};"
                     except Exception as e:
                         return {"status": "error", "message": f"Invalid move_resize coordinates: {e}"}
 
@@ -3286,6 +3286,9 @@ class PlasmallmDriverService(dbus.service.Object):
                 var windows = workspace.windowList();
                 var targetUuid = "{target_uuid}";
                 var success = false;
+                var appliedAction = "";
+                var errMsg = "";
+                var readBack = null;
                 for (var i = 0; i < windows.length; ++i) {{
                     var w = windows[i];
                     var uuid_str = "";
@@ -3295,23 +3298,32 @@ class PlasmallmDriverService(dbus.service.Object):
                         uuid_str = String(w.internalId);
                     }}
                     if (uuid_str === targetUuid) {{
-                        if ("{action}" === "minimize") {{
-                            w.minimized = true;
-                        }} else if ("{action}" === "maximize") {{
-                            w.maximized = true;
-                        }} else if ("{action}" === "restore") {{
-                            w.minimized = false;
-                            w.maximized = false;
-                        }} else if ("{action}" === "close") {{
-                            w.closeWindow();
-                        }} else if ("{action}" === "move_resize") {{
-                            {js_geom_assignment}
-                        }}
                         success = true;
+                        try {{
+                            if ("{action}" === "minimize") {{
+                                w.minimized = true;
+                                appliedAction = "minimize";
+                            }} else if ("{action}" === "maximize") {{
+                                w.setMaximize(true, true);
+                                appliedAction = "maximize";
+                            }} else if ("{action}" === "restore") {{
+                                w.minimized = false;
+                                w.setMaximize(false, false);
+                                appliedAction = "restore";
+                            }} else if ("{action}" === "close") {{
+                                w.closeWindow();
+                                appliedAction = "close";
+                            }} else if ("{action}" === "move_resize") {{
+                                {js_geom_assignment}
+                                appliedAction = "move_resize";
+                            }}
+                        }} catch(e) {{
+                            errMsg = String(e);
+                        }}
                         break;
                     }}
                 }}
-                callDBus("com.joshuaroman.plasmallm.DesktopDriver", "/com/joshuaroman/plasmallm/DesktopDriver", "com.joshuaroman.plasmallm.DesktopDriver", "ReceiveWindowsInfo", success ? "success" : "not_found");
+                callDBus("com.joshuaroman.plasmallm.DesktopDriver", "/com/joshuaroman/plasmallm/DesktopDriver", "com.joshuaroman.plasmallm.DesktopDriver", "ReceiveWindowsInfo", JSON.stringify({{ found: success, applied: appliedAction, error: errMsg, geometry: readBack }}));
                 """
                 
                 self._temp_windows_data = None
@@ -3354,13 +3366,24 @@ class PlasmallmDriverService(dbus.service.Object):
                 if self._temp_windows_data is None:
                     return {"status": "error", "message": "Failed to apply window action (timeout)"}
                 
-                res_status = self._temp_windows_data.strip()
+                res_payload = self._temp_windows_data.strip()
                 self._temp_windows_data = None
-                
-                if res_status == "success":
-                    return {"status": "success"}
-                else:
+
+                try:
+                    res_status = json.loads(res_payload)
+                except (TypeError, json.JSONDecodeError) as parse_e:
+                    return {"status": "error", "message": f"Invalid KWin action response: {parse_e}"}
+
+                if not res_status.get("found", False):
                     return {"status": "error", "message": f"Window not found: {target_uuid}"}
+                if res_status.get("error"):
+                    return {"status": "error", "message": res_status["error"]}
+
+                return {
+                    "status": "success",
+                    "applied": res_status.get("applied", ""),
+                    "geometry": res_status.get("geometry")
+                }
 
             elif method == "read_selection":
                 self.portal.press_key("ctrl+c")
