@@ -3605,10 +3605,12 @@ def main():
         sys.exit(0 if success else 1)
 
     if session_bus.name_has_owner("com.joshuaroman.plasmallm.DesktopDriver"):
-        print("[Daemon] Another instance of plasmallm-driver is already running.")
-        success = terminate_existing_instance(session_bus)
-        if not success:
-            sys.exit(1)
+        print(
+            "[Daemon] Error: another instance of plasmallm-driver is already "
+            "running; refusing to terminate it. Run with --terminate to stop "
+            "the existing instance."
+        )
+        sys.exit(77)
 
     portal_controller = PortalRemoteDesktop(session_bus)
     service = PlasmallmDriverService(portal_controller)

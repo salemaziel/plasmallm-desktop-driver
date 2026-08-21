@@ -51,7 +51,7 @@ install-user:
 		PYTHON_EXEC="/usr/bin/python3"; \
 	fi; \
 	cat packaging/systemd/plasmallm-desktop-driver.service | \
-		sed "s|ExecStart=.*|ExecStart=$$PYTHON_EXEC $(PWD)/plasmallm-desktop-driver.py|" > \
+		sed "s|ExecStart=.*|ExecStart=$$PYTHON_EXEC -u $(PWD)/plasmallm-desktop-driver.py|" > \
 		$(HOME)/.config/systemd/user/plasmallm-desktop-driver.service
 	@systemctl --user daemon-reload
 	@mkdir -p $(HOME)/.local/share/applications
