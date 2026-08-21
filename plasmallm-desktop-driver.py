@@ -471,6 +471,7 @@ class PortalRemoteDesktop:
             first_stream = streams[0]
             self.stream_id = int(first_stream[0])
             properties = first_stream[1]
+            print(f"[Portal] Start response stream properties: {properties!r}")
 
             physical_w, physical_h = self.width, self.height
             if "size" in properties:
@@ -493,11 +494,12 @@ class PortalRemoteDesktop:
             print("[Portal] Error in start response:", e)
             if self.pending_callback:
                 self.pending_callback(False)
-        print(
-            f"[Portal] Session started successfully! Stream ID: {self.stream_id}, Resolution: {self.width}x{self.height}, Scale Factor: {self.scale_factor}"
-        )
-        if self.pending_callback:
-            self.pending_callback(True)
+        else:
+            print(
+                f"[Portal] Session started successfully! Stream ID: {self.stream_id}, Resolution: {self.width}x{self.height}, Scale Factor: {self.scale_factor}"
+            )
+            if self.pending_callback:
+                self.pending_callback(True)
 
     def close(self):
         # Clean up any pending request signal receivers to avoid leaks
