@@ -59,6 +59,50 @@ DEFAULT_ROLES = [
 DEFAULT_MAX_DEPTH = 6
 DEFAULT_MAX_CHILDREN = 50
 
+# Applications whose accessible subtree must never be walked.
+#
+# Descending into plasmashell over AT-SPI *crashes plasmashell*, taking the
+# panel, the desktop and the PlasmaLLM widget's own conversation with it.  This
+# was reproduced in isolation: walking every app kills it, walking only
+# 'random_color_clicker.py' does not, and walking only 'plasmashell' does --
+# with this helper as the sole client, no daemon, portal or D-Bus session
+# involved.  The fault is in the target process's Qt accessibility bridge, so it
+# is not survivable from here: the helper is already a separate process and
+# still exits 0 with a valid payload while its victim dies.  Skipping the app is
+# the only remedy available on this side.
+#
+# kwin is listed as a precaution rather than a reproduction.  It is the
+# compositor; a crash there ends the whole session instead of one process, and
+# neither it nor plasmashell is ever a thing the model is asked to drive.
+# Screenshots still show both, so nothing the model needs is lost.
+#
+# Enumerating app names is safe -- only recursion is fatal -- so skipped apps
+# are still listed, just never descended into.
+SKIP_APP_NAMES = frozenset({"plasmashell", "kwin"})
+
+
+def _skipped_apps():
+    """Names never recursed into: the built-in list plus any env additions.
+
+    PLASMALLM_A11Y_SKIP_APPS is a comma-separated list, so a user whose own
+    toolkit has the same defect can exclude it without editing this file.
+    """
+    extra = os.environ.get("PLASMALLM_A11Y_SKIP_APPS", "")
+    names = set(SKIP_APP_NAMES)
+    for item in extra.split(","):
+        item = item.strip().lower()
+        if item:
+            names.add(item)
+    return names
+
+
+def _is_skipped(app, skipped):
+    try:
+        name = app.get_name() or ""
+    except Exception:
+        return False
+    return name.strip().lower() in skipped
+
 # Bound each individual AT-SPI D-Bus round trip.  These are blocking calls into
 # other applications, so an unresponsive client would otherwise stall the whole
 # walk until libdbus' 25 s default expires.
@@ -105,6 +149,8 @@ def _query_focus(Atspi):
             pass
         return None
 
+    skipped = _skipped_apps()
+
     desktop_count = Atspi.get_desktop_count()
     for d_idx in range(desktop_count):
         desktop = Atspi.get_desktop(d_idx)
@@ -114,6 +160,8 @@ def _query_focus(Atspi):
         for a_idx in range(app_count):
             app = desktop.get_child_at_index(a_idx)
             if not app:
+                continue
+            if _is_skipped(app, skipped):
                 continue
             focused = find_focused(app)
             if focused:
@@ -151,6 +199,7 @@ def _query_tree(Atspi, request):
 
     role_set = set(roles)
     elements = []
+    skipped = _skipped_apps()
 
     def recurse_elements(accessible, depth=0):
         if not accessible or depth > max_depth:
@@ -199,6 +248,11 @@ def _query_tree(Atspi, request):
                 app_name = app.get_name()
             except Exception:
                 app_name = "Unknown"
+
+            # Unconditional: the crash does not care why the app was selected,
+            # so an explicit target must not be able to opt back into it.
+            if app_name.strip().lower() in skipped:
+                continue
 
             if (
                 target_app_name
