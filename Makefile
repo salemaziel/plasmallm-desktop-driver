@@ -16,6 +16,7 @@ INSTALL_PY_FILES := \
 	plasmallm-desktop-driver.py \
 	plasmallm-auth-dialog.py \
 	plasmallm-indicator.py \
+	plasmallm-a11y-helper.py \
 	plasmallm-test-applet.py
 
 install:
@@ -27,6 +28,7 @@ install:
 	         $(DESTDIR)$(PREFIX)/plasmallm-test-applet.py \
 	         $(DESTDIR)$(PREFIX)/plasmallm-auth-dialog.py \
 	         $(DESTDIR)$(PREFIX)/plasmallm-indicator.py \
+	         $(DESTDIR)$(PREFIX)/plasmallm-a11y-helper.py \
 	         $(DESTDIR)$(PREFIX)/check_deps.sh
 	@install -d $(DESTDIR)/usr/lib/systemd/user
 	@cat packaging/systemd/plasmallm-desktop-driver.service | \

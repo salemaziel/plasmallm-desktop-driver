@@ -64,65 +64,118 @@ def _get_mono_font_path() -> Optional[str]:
     return None
 
 
-def get_focused_accessibility_element() -> Optional[dict]:
-    try:
-        import gi
-        gi.require_version('Atspi', '2.0')
-        from gi.repository import Atspi
-        
-        def find_focused(accessible):
-            if not accessible:
-                return None
-            try:
-                state_set = accessible.get_state_set()
-                if state_set and state_set.contains(Atspi.StateType.FOCUSED):
-                    return accessible
-            except Exception:
-                return None
-            
-            try:
-                count = accessible.get_child_count()
-                for i in range(count):
-                    child = accessible.get_child_at_index(i)
-                    res = find_focused(child)
-                    if res:
-                        return res
-            except Exception:
-                pass
+A11Y_HELPER_SCRIPT = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "plasmallm-a11y-helper.py"
+)
+
+# Wall-clock ceilings for a helper run.  AT-SPI calls are blocking D-Bus round
+# trips into other applications, so a wedged client must not stall the command
+# worker indefinitely.  The focus query runs after every successful command and
+# is kept tighter than the full tree walk.
+A11Y_FOCUS_TIMEOUT = 5.0
+A11Y_TREE_TIMEOUT = 15.0
+
+# After a crash, a timeout, or a system without AT-SPI, stop paying for a
+# process spawn on every single command for a while.
+A11Y_BACKOFF_SECONDS = 60.0
+
+_a11y_lock = threading.Lock()
+_a11y_retry_after = 0.0
+
+
+def _a11y_backoff(reason: str) -> None:
+    global _a11y_retry_after
+    with _a11y_lock:
+        _a11y_retry_after = time.monotonic() + A11Y_BACKOFF_SECONDS
+    print(
+        f"[A11y] {reason}; suspending accessibility queries for "
+        f"{int(A11Y_BACKOFF_SECONDS)}s"
+    )
+
+
+def run_a11y_helper(mode: str, request: dict, timeout: float) -> Optional[dict]:
+    """Run one AT-SPI query in a throwaway subprocess.
+
+    libatspi holds unsynchronised global state and ties its accessibility-bus
+    connection to the GMainContext live at initialisation.  The daemon runs a
+    GLib main loop on the main thread and executes commands on a worker thread,
+    so calling libatspi in-process raced the main loop's dispatch of that same
+    connection and killed the daemon with SIGSEGV.  A segfault is not a Python
+    exception, so the try/except around each AT-SPI call could never contain it.
+
+    Isolating the query means a fault or a hang costs one query.  Losing the
+    daemon would also lose the portal screen-cast session, which cannot be
+    restored without prompting the user for consent again.
+    """
+    with _a11y_lock:
+        if time.monotonic() < _a11y_retry_after:
             return None
 
-        desktop_count = Atspi.get_desktop_count()
-        for d_idx in range(desktop_count):
-            desktop = Atspi.get_desktop(d_idx)
-            if not desktop:
-                continue
-            app_count = desktop.get_child_count()
-            for a_idx in range(app_count):
-                app = desktop.get_child_at_index(a_idx)
-                if not app:
-                    continue
-                focused = find_focused(app)
-                if focused:
-                    try:
-                        app_name = app.get_name()
-                    except Exception:
-                        app_name = "Unknown"
-                    try:
-                        name = focused.get_name()
-                    except Exception:
-                        name = "Unknown"
-                    try:
-                        role = focused.get_role_name()
-                    except Exception:
-                        role = "Unknown"
-                    return {
-                        "app_name": app_name,
-                        "name": name,
-                        "role": role
-                    }
+    if not os.path.isfile(A11Y_HELPER_SCRIPT):
+        _a11y_backoff(f"helper not found at {A11Y_HELPER_SCRIPT}")
+        return None
+
+    try:
+        proc = subprocess.run(  # nosec B603
+            [sys.executable, A11Y_HELPER_SCRIPT, mode],
+            input=json.dumps(request),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        _a11y_backoff(f"{mode} query exceeded {timeout:g}s and was killed")
+        return None
+    except FileNotFoundError:
+        _a11y_backoff(f"helper not found at {A11Y_HELPER_SCRIPT}")
+        return None
     except Exception as e:
-        print(f"[Daemon] Warning: Failed to query AT-SPI focus: {e}")
+        _a11y_backoff(f"could not spawn {mode} query helper: {e}")
+        return None
+
+    stderr = (proc.stderr or "").strip()
+
+    if proc.returncode < 0:
+        # Negative return code means the child died on a signal.  This is the
+        # failure the isolation exists for: report it and keep serving.
+        _a11y_backoff(
+            f"{mode} query helper terminated by signal {-proc.returncode} "
+            "(the daemon is unaffected)"
+        )
+        if stderr:
+            print(f"[A11y] helper stderr: {stderr}")
+        return None
+
+    if proc.returncode != 0:
+        print(f"[A11y] Warning: {mode} query helper exited {proc.returncode}")
+        if stderr:
+            print(f"[A11y] helper stderr: {stderr}")
+        return None
+
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError:
+        print(f"[A11y] Warning: unparsable {mode} query response")
+        if stderr:
+            print(f"[A11y] helper stderr: {stderr}")
+        return None
+
+    status = data.get("status")
+    if status == "ok":
+        return data
+    if status == "unavailable":
+        _a11y_backoff(f"AT-SPI unavailable: {data.get('message', 'unknown reason')}")
+        return None
+
+    print(f"[A11y] Warning: {mode} query failed: {data.get('message', 'unknown error')}")
     return None
+
+
+def get_focused_accessibility_element() -> Optional[dict]:
+    data = run_a11y_helper("focus", {}, A11Y_FOCUS_TIMEOUT)
+    if not data:
+        return None
+    return data.get("focused_item")
 
 
 # X11 keysym mappings for common keys
@@ -1984,101 +2037,91 @@ class PlasmallmDriverService(dbus.service.Object):
                 return w["geometry"]
         return None
 
-    def _get_pruned_accessibility_tree(self) -> List[dict]:
-        res = []
-        try:
-            import gi
-            gi.require_version('Atspi', '2.0')
-            from gi.repository import Atspi
-            
-            target_app_name = None
-            if self.operating_context_uuid:
-                wins = self._query_kwin_windows()
-                for w in wins:
-                    real_uuid = self.window_id_map.get(w["uuid"])
-                    if real_uuid == self.operating_context_uuid:
-                        target_app_name = w["title"]
-                        break
-            
-            screen_w = self.portal.width
-            screen_h = self.portal.height
-            
-            def recurse_elements(accessible, depth=0):
-                if not accessible or depth > 6:
-                    return
-                try:
-                    state_set = accessible.get_state_set()
-                    if state_set and state_set.contains(Atspi.StateType.SHOWING):
-                        role = accessible.get_role_name()
-                        name = accessible.get_name()
-                        
-                        if role in ("push button", "text", "check box", "combo box", "toggle button", "radio button", "menu item", "link", "page tab"):
-                            try:
-                                bbox = accessible.get_extents(Atspi.CoordType.SCREEN)
-                                left_nx = max(0, min(1000, int((bbox.x / screen_w) * 1000.0)))
-                                right_nx = max(0, min(1000, int(((bbox.x + bbox.width) / screen_w) * 1000.0)))
-                                top_ny = max(0, min(1000, int((bbox.y / screen_h) * 1000.0)))
-                                bottom_ny = max(0, min(1000, int(((bbox.y + bbox.height) / screen_h) * 1000.0)))
-                                center_nx = (left_nx + right_nx) // 2
-                                center_ny = (top_ny + bottom_ny) // 2
-                                
-                                if self.operating_context_uuid:
-                                    geom = self._get_operating_context_geometry()
-                                    if geom:
-                                        wx, wy, ww, wh = geom["x"], geom["y"], geom["width"], geom["height"]
-                                        left_nx = max(0, min(1000, int(((bbox.x - wx) / ww) * 1000.0)))
-                                        right_nx = max(0, min(1000, int(((bbox.x + bbox.width - wx) / ww) * 1000.0)))
-                                        top_ny = max(0, min(1000, int(((bbox.y - wy) / wh) * 1000.0)))
-                                        bottom_ny = max(0, min(1000, int(((bbox.y + bbox.height - wy) / wh) * 1000.0)))
-                                        center_nx = (left_nx + right_nx) // 2
-                                        center_ny = (top_ny + bottom_ny) // 2
-                                
-                                res.append({
-                                    "role": role,
-                                    "name": name if name else "",
-                                    "bounds": {
-                                        "left_nx": left_nx,
-                                        "right_nx": right_nx,
-                                        "top_ny": top_ny,
-                                        "bottom_ny": bottom_ny,
-                                        "center_nx": center_nx,
-                                        "center_ny": center_ny
-                                    }
-                                })
-                            except Exception:
-                                pass
-                except Exception:
-                    pass
-                
-                try:
-                    count = accessible.get_child_count()
-                    for i in range(min(count, 50)):
-                        child = accessible.get_child_at_index(i)
-                        recurse_elements(child, depth + 1)
-                except Exception:
-                    pass
+    ACCESSIBILITY_TREE_ROLES = [
+        "push button",
+        "text",
+        "check box",
+        "combo box",
+        "toggle button",
+        "radio button",
+        "menu item",
+        "link",
+        "page tab",
+    ]
 
-            desktop_count = Atspi.get_desktop_count()
-            for d_idx in range(desktop_count):
-                desktop = Atspi.get_desktop(d_idx)
-                if not desktop:
-                    continue
-                app_count = desktop.get_child_count()
-                for a_idx in range(app_count):
-                    app = desktop.get_child_at_index(a_idx)
-                    if not app:
-                        continue
-                    try:
-                        app_name = app.get_name()
-                    except Exception:
-                        app_name = "Unknown"
-                        
-                    if target_app_name and target_app_name.lower() not in app_name.lower() and app_name.lower() not in target_app_name.lower():
-                        continue
-                        
-                    recurse_elements(app)
-        except Exception as e:
-            print(f"[Daemon] Accessibility tree query failed: {e}")
+    def _get_pruned_accessibility_tree(self) -> List[dict]:
+        target_app_name = None
+        if self.operating_context_uuid:
+            wins = self._query_kwin_windows()
+            for w in wins:
+                real_uuid = self.window_id_map.get(w["uuid"])
+                if real_uuid == self.operating_context_uuid:
+                    target_app_name = w["title"]
+                    break
+
+        screen_w = self.portal.width
+        screen_h = self.portal.height
+        if not screen_w or not screen_h:
+            print("[A11y] Warning: screen geometry unknown, skipping tree query")
+            return []
+
+        data = run_a11y_helper(
+            "tree",
+            {
+                "target_app_name": target_app_name,
+                "roles": self.ACCESSIBILITY_TREE_ROLES,
+                "max_depth": 6,
+                "max_children": 50,
+            },
+            A11Y_TREE_TIMEOUT,
+        )
+        if not data:
+            return []
+
+        # The helper reports raw screen pixels; normalisation to the 0-1000
+        # space stays here because it depends on the operating context.  The
+        # context geometry is resolved once instead of once per element - it
+        # costs a KWin script round trip.
+        geom = None
+        if self.operating_context_uuid:
+            geom = self._get_operating_context_geometry()
+        if geom and (not geom.get("width") or not geom.get("height")):
+            geom = None
+
+        res = []
+        for el in data.get("elements", []):
+            try:
+                x = el["x"]
+                y = el["y"]
+                width = el["width"]
+                height = el["height"]
+
+                if geom:
+                    wx, wy, ww, wh = geom["x"], geom["y"], geom["width"], geom["height"]
+                    left_nx = max(0, min(1000, int(((x - wx) / ww) * 1000.0)))
+                    right_nx = max(0, min(1000, int(((x + width - wx) / ww) * 1000.0)))
+                    top_ny = max(0, min(1000, int(((y - wy) / wh) * 1000.0)))
+                    bottom_ny = max(0, min(1000, int(((y + height - wy) / wh) * 1000.0)))
+                else:
+                    left_nx = max(0, min(1000, int((x / screen_w) * 1000.0)))
+                    right_nx = max(0, min(1000, int(((x + width) / screen_w) * 1000.0)))
+                    top_ny = max(0, min(1000, int((y / screen_h) * 1000.0)))
+                    bottom_ny = max(0, min(1000, int(((y + height) / screen_h) * 1000.0)))
+
+                res.append({
+                    "role": el.get("role", ""),
+                    "name": el.get("name", ""),
+                    "bounds": {
+                        "left_nx": left_nx,
+                        "right_nx": right_nx,
+                        "top_ny": top_ny,
+                        "bottom_ny": bottom_ny,
+                        "center_nx": (left_nx + right_nx) // 2,
+                        "center_ny": (top_ny + bottom_ny) // 2,
+                    }
+                })
+            except (KeyError, TypeError, ZeroDivisionError):
+                continue
         return res
 
     def _execute_screenshot_grid(self, max_width: int, rows: int, cols: int, preloaded_img: Optional[Image.Image] = None, save_path: Optional[str] = None) -> dict:
