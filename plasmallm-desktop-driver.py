@@ -1850,10 +1850,20 @@ class PlasmallmDriverService(dbus.service.Object):
                         }
                     }
                 } catch(e) {}
-                res.push(w.caption + "|" + w.x + "|" + w.y + "|" + w.width + "|" + w.height + "|" + uuid_str + "|" + isMinimized + "|" + isActive + "|" + onCurrentDesktop);
+                res.push({
+                    title: w.caption,
+                    x: w.x,
+                    y: w.y,
+                    width: w.width,
+                    height: w.height,
+                    uuid: uuid_str,
+                    minimized: isMinimized === "1",
+                    active: isActive === "1",
+                    onCurrentDesktop: onCurrentDesktop === "1"
+                });
             }
         }
-        callDBus("com.joshuaroman.plasmallm.DesktopDriver", "/com/joshuaroman/plasmallm/DesktopDriver", "com.joshuaroman.plasmallm.DesktopDriver", "ReceiveWindowsInfo", res.join("\\n"));
+        callDBus("com.joshuaroman.plasmallm.DesktopDriver", "/com/joshuaroman/plasmallm/DesktopDriver", "com.joshuaroman.plasmallm.DesktopDriver", "ReceiveWindowsInfo", JSON.stringify(res));
         """
         
         script_path = None
@@ -1903,63 +1913,64 @@ class PlasmallmDriverService(dbus.service.Object):
         screen_w = float(self.portal.width)
         screen_h = float(self.portal.height)
         
-        raw_lines = self._temp_windows_data.split("\n")
+        raw_payload = self._temp_windows_data
         self._temp_windows_data = None  # Clear it
-        
-        for line in raw_lines:
-            if not line:
-                continue
-            parts = line.split("|")
-            if len(parts) >= 6:
-                try:
-                    title = parts[0]
-                    wx = float(parts[1])
-                    wy = float(parts[2])
-                    ww = float(parts[3])
-                    wh = float(parts[4])
-                    uuid_val = parts[5]
-                    
-                    is_minimized = parts[6] == "1" if len(parts) > 6 else False
-                    is_active = parts[7] == "1" if len(parts) > 7 else False
-                    on_current_desktop = parts[8] == "1" if len(parts) > 8 else True
-                    
-                    # Calculate normalized bounds
-                    left_nx = max(0, min(1000, int((wx / screen_w) * 1000.0)))
-                    right_nx = max(0, min(1000, int(((wx + ww) / screen_w) * 1000.0)))
-                    top_ny = max(0, min(1000, int((wy / screen_h) * 1000.0)))
-                    bottom_ny = max(0, min(1000, int(((wy + wh) / screen_h) * 1000.0)))
-                    center_nx = max(0, min(1000, int(((wx + ww / 2.0) / screen_w) * 1000.0)))
-                    center_ny = max(0, min(1000, int(((wy + wh / 2.0) / screen_h) * 1000.0)))
-                    
-                    if uuid_val not in self.window_uuid_map:
-                        w_id = f"w{len(self.window_uuid_map) + 1}"
-                        self.window_uuid_map[uuid_val] = w_id
-                        self.window_id_map[w_id] = uuid_val
-                    simple_uuid = self.window_uuid_map[uuid_val]
-                    
-                    windows_list.append({
-                        "title": title,
-                        "uuid": simple_uuid,
-                        "minimized": is_minimized,
-                        "active": is_active,
-                        "on_current_desktop": on_current_desktop,
-                        "geometry": {
-                            "x": wx,
-                            "y": wy,
-                            "width": ww,
-                            "height": wh
-                        },
-                        "normalized_bounds": {
-                            "left_nx": left_nx,
-                            "right_nx": right_nx,
-                            "top_ny": top_ny,
-                            "bottom_ny": bottom_ny,
-                            "center_nx": center_nx,
-                            "center_ny": center_ny
-                        }
-                    })
-                except Exception as parse_e:
-                    print(f"[Daemon] Warning: failed to parse window line '{line}': {parse_e}")
+        try:
+            raw_windows = json.loads(raw_payload)
+        except (TypeError, json.JSONDecodeError) as parse_e:
+            print(f"[Daemon] Warning: failed to parse window payload '{raw_payload[:500]}': {parse_e}")
+            return []
+
+        for window_data in raw_windows:
+            try:
+                title = window_data["title"]
+                wx = float(window_data["x"])
+                wy = float(window_data["y"])
+                ww = float(window_data["width"])
+                wh = float(window_data["height"])
+                uuid_val = window_data["uuid"]
+
+                is_minimized = window_data.get("minimized", False)
+                is_active = window_data.get("active", False)
+                on_current_desktop = window_data.get("onCurrentDesktop", True)
+
+                # Calculate normalized bounds
+                left_nx = max(0, min(1000, int((wx / screen_w) * 1000.0)))
+                right_nx = max(0, min(1000, int(((wx + ww) / screen_w) * 1000.0)))
+                top_ny = max(0, min(1000, int((wy / screen_h) * 1000.0)))
+                bottom_ny = max(0, min(1000, int(((wy + wh) / screen_h) * 1000.0)))
+                center_nx = max(0, min(1000, int(((wx + ww / 2.0) / screen_w) * 1000.0)))
+                center_ny = max(0, min(1000, int(((wy + wh / 2.0) / screen_h) * 1000.0)))
+
+                if uuid_val not in self.window_uuid_map:
+                    w_id = f"w{len(self.window_uuid_map) + 1}"
+                    self.window_uuid_map[uuid_val] = w_id
+                    self.window_id_map[w_id] = uuid_val
+                simple_uuid = self.window_uuid_map[uuid_val]
+
+                windows_list.append({
+                    "title": title,
+                    "uuid": simple_uuid,
+                    "minimized": is_minimized,
+                    "active": is_active,
+                    "on_current_desktop": on_current_desktop,
+                    "geometry": {
+                        "x": wx,
+                        "y": wy,
+                        "width": ww,
+                        "height": wh
+                    },
+                    "normalized_bounds": {
+                        "left_nx": left_nx,
+                        "right_nx": right_nx,
+                        "top_ny": top_ny,
+                        "bottom_ny": bottom_ny,
+                        "center_nx": center_nx,
+                        "center_ny": center_ny
+                    }
+                })
+            except Exception as parse_e:
+                print(f"[Daemon] Warning: failed to parse window record {window_data!r}: {parse_e}")
                     
         return windows_list
 
