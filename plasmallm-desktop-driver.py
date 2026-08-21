@@ -3278,7 +3278,11 @@ class PlasmallmDriverService(dbus.service.Object):
                         rw = int((nw / 1000.0) * screen_w)
                         rh = int((nh / 1000.0) * screen_h)
                         
-                        js_geom_assignment = f"w.frameGeometry = {{ x: {rx}, y: {ry}, width: {rw}, height: {rh} }};"
+                        js_geom_assignment = (
+                            f"w.frameGeometry = {{ x: {rx}, y: {ry}, width: {rw}, height: {rh} }};"
+                            f" readBack = {{ x: w.frameGeometry.x, y: w.frameGeometry.y,"
+                            f" width: w.frameGeometry.width, height: w.frameGeometry.height }};"
+                        )
                     except Exception as e:
                         return {"status": "error", "message": f"Invalid move_resize coordinates: {e}"}
 
