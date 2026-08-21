@@ -93,7 +93,7 @@ systemctl --user enable --now plasmallm-desktop-driver.service
 You can test the daemon's input emulation, portal negotiation, consent dialog, and screenshot functions using the built-in diagnostic applet:
 
 ```bash
-python3 plasmallm-test-applet.py
+python3 test/plasmallm-test-applet.py
 ```
 
 ---

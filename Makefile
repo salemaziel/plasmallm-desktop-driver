@@ -17,13 +17,13 @@ INSTALL_PY_FILES := \
 	plasmallm-auth-dialog.py \
 	plasmallm-indicator.py \
 	plasmallm-a11y-helper.py \
-	plasmallm-test-applet.py
+	test/plasmallm-test-applet.py
 
 install:
 	@echo "Installing to $(DESTDIR)$(PREFIX)..."
 	@install -d $(DESTDIR)$(PREFIX)
 	@cp -a $(INSTALL_PY_FILES) check_deps.sh requirements.txt README.md $(DESTDIR)$(PREFIX)/
-	@chmod -x $(addprefix $(DESTDIR)$(PREFIX)/,$(INSTALL_PY_FILES))
+	@chmod -x $(addprefix $(DESTDIR)$(PREFIX)/,$(notdir $(INSTALL_PY_FILES)))
 	@chmod +x $(DESTDIR)$(PREFIX)/plasmallm-desktop-driver.py \
 	         $(DESTDIR)$(PREFIX)/plasmallm-test-applet.py \
 	         $(DESTDIR)$(PREFIX)/plasmallm-auth-dialog.py \
