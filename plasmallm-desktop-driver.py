@@ -107,12 +107,16 @@ def run_a11y_helper(mode: str, request: dict, timeout: float) -> Optional[dict]:
     daemon would also lose the portal screen-cast session, which cannot be
     restored without prompting the user for consent again.
     """
+    def record_failure(reason: str) -> None:
+        if mode != "probe":
+            _a11y_backoff(reason)
+
     with _a11y_lock:
         if time.monotonic() < _a11y_retry_after:
             return None
 
     if not os.path.isfile(A11Y_HELPER_SCRIPT):
-        _a11y_backoff(f"helper not found at {A11Y_HELPER_SCRIPT}")
+        record_failure(f"helper not found at {A11Y_HELPER_SCRIPT}")
         return None
 
     try:
@@ -124,13 +128,13 @@ def run_a11y_helper(mode: str, request: dict, timeout: float) -> Optional[dict]:
             timeout=timeout,
         )
     except subprocess.TimeoutExpired:
-        _a11y_backoff(f"{mode} query exceeded {timeout:g}s and was killed")
+        record_failure(f"{mode} query exceeded {timeout:g}s and was killed")
         return None
     except FileNotFoundError:
-        _a11y_backoff(f"helper not found at {A11Y_HELPER_SCRIPT}")
+        record_failure(f"helper not found at {A11Y_HELPER_SCRIPT}")
         return None
     except Exception as e:
-        _a11y_backoff(f"could not spawn {mode} query helper: {e}")
+        record_failure(f"could not spawn {mode} query helper: {e}")
         return None
 
     stderr = (proc.stderr or "").strip()
@@ -138,7 +142,7 @@ def run_a11y_helper(mode: str, request: dict, timeout: float) -> Optional[dict]:
     if proc.returncode < 0:
         # Negative return code means the child died on a signal.  This is the
         # failure the isolation exists for: report it and keep serving.
-        _a11y_backoff(
+        record_failure(
             f"{mode} query helper terminated by signal {-proc.returncode} "
             "(the daemon is unaffected)"
         )
@@ -164,7 +168,7 @@ def run_a11y_helper(mode: str, request: dict, timeout: float) -> Optional[dict]:
     if status == "ok":
         return data
     if status == "unavailable":
-        _a11y_backoff(f"AT-SPI unavailable: {data.get('message', 'unknown reason')}")
+        record_failure(f"AT-SPI unavailable: {data.get('message', 'unknown reason')}")
         return None
 
     print(f"[A11y] Warning: {mode} query failed: {data.get('message', 'unknown error')}")
@@ -3608,6 +3612,15 @@ def main():
 
     portal_controller = PortalRemoteDesktop(session_bus)
     service = PlasmallmDriverService(portal_controller)
+
+    a11y_probe = run_a11y_helper("probe", {}, A11Y_FOCUS_TIMEOUT)
+    if a11y_probe and a11y_probe.get("available"):
+        print("[Daemon] AT-SPI: available")
+    else:
+        print(
+            "[Daemon] AT-SPI: unavailable (toolkit-accessibility=false) — "
+            "accessibility trees will be empty"
+        )
 
     # Do not auto-start portal session on boot anymore since session management is transactional now.
     # However, let's keep portal reference initialized.

@@ -24,7 +24,7 @@ without prompting them again.
 
 Protocol
 --------
-  argv[1]  mode: "focus" or "tree"
+  argv[1]  mode: "focus", "tree", or "probe"
   stdin    JSON request object (may be empty)
   stdout   exactly one JSON response object
   stderr   free-form warnings, prefixed "[A11y]"
@@ -214,7 +214,7 @@ def _query_tree(Atspi, request):
 
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
-    if mode not in ("focus", "tree"):
+    if mode not in ("focus", "tree", "probe"):
         _emit({"status": "error", "message": "unknown mode: %r" % mode})
 
     try:
@@ -236,6 +236,8 @@ def main():
         gi.require_version("Atspi", "2.0")
         from gi.repository import Atspi
     except Exception as e:
+        if mode == "probe":
+            _emit({"status": "ok", "available": False, "message": "AT-SPI bindings missing: %s" % e})
         _emit({"status": "unavailable", "message": "AT-SPI bindings missing: %s" % e})
 
     try:
@@ -249,7 +251,15 @@ def main():
     try:
         rc = Atspi.init()
     except Exception as e:
+        if mode == "probe":
+            _emit({"status": "ok", "available": False, "message": "Atspi.init() failed: %s" % e})
         _emit({"status": "unavailable", "message": "Atspi.init() failed: %s" % e})
+    if mode == "probe":
+        _emit({
+            "status": "ok",
+            "available": rc < 2,
+            "message": "AT-SPI is available" if rc < 2 else "accessibility bus unavailable (Atspi.init() returned %d)" % rc,
+        })
     if rc >= 2:
         _emit({
             "status": "unavailable",
