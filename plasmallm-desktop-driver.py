@@ -3204,9 +3204,6 @@ class PlasmallmDriverService(dbus.service.Object):
                     ww = geom["width"]
                     wh = geom["height"]
 
-                    if hasattr(self, "portal") and self.portal:
-                        self.portal.move_mouse(wx + ww / 2.0, wy + wh / 2.0)
-
                     x1 = int((wx / screen_w) * img_w)
                     y1 = int((wy / screen_h) * img_h)
                     x2 = int(((wx + ww) / screen_w) * img_w)
@@ -3219,12 +3216,6 @@ class PlasmallmDriverService(dbus.service.Object):
 
                     if x2 > x1 and y2 > y1:
                         img = img.crop((x1, y1, x2, y2))
-                else:
-                    if hasattr(self, "portal") and self.portal:
-                        screen_w = self.portal.width
-                        screen_h = self.portal.height
-                        self.portal.move_mouse(screen_w / 2.0, screen_h / 2.0)
-
                 scale_factor = getattr(self.portal, "scale_factor", 1.0)
                 if scale_factor > 0:
                     dpi_scale_multiplier = 1.0 / scale_factor
