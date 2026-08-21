@@ -22,6 +22,7 @@ import random
 import signal
 import argparse
 import queue
+import tempfile
 from typing import Optional, Tuple, List
 
 try:
@@ -1455,7 +1456,6 @@ class PlasmallmDriverService(dbus.service.Object):
             self.SessionStatusChanged(False)
 
     def _get_active_window_geometry(self) -> Optional[Tuple[float, float, float, float]]:
-        import tempfile
         import os
         import time
 
@@ -1807,7 +1807,6 @@ class PlasmallmDriverService(dbus.service.Object):
         return x, y
 
     def _query_kwin_windows(self) -> List[dict]:
-        import tempfile
         
         # Clear previous data
         self._temp_windows_data = None
