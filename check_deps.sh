@@ -56,6 +56,7 @@ check_cmd python3 || MISSING_DEPS=1
 check_cmd gst-launch-1.0 || MISSING_DEPS=1
 check_python_module PIL || MISSING_DEPS=1
 check_python_module dbus || MISSING_DEPS=1
+check_python_module dbus_next || MISSING_DEPS=1
 check_python_gi || MISSING_DEPS=1
 check_gui_library || MISSING_DEPS=1
 
@@ -63,9 +64,9 @@ if [ $MISSING_DEPS -ne 0 ]; then
     echo ""
     echo "[!] Some dependencies are missing. Please install them using your package manager."
     echo "    On Fedora/RHEL:"
-    echo "        sudo dnf install gstreamer1 gstreamer1-plugins-base pipewire-gstreamer python3-pillow python3-dbus python3-gobject python3-pyside6"
+    echo "        sudo dnf install gstreamer1 gstreamer1-plugins-base pipewire-gstreamer python3-pillow python3-dbus python3-dbus-next python3-gobject python3-pyside6"
     echo "    On Ubuntu/Debian:"
-    echo "        sudo apt install gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-pipewire python3-pillow python3-dbus python3-gi python3-pyside6"
+    echo "        sudo apt install gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-pipewire python3-pillow python3-dbus python3-dbus-next python3-gi python3-pyside6"
     echo "    Alternatively, you can install python dependencies via pip:"
     echo "        pip install -r requirements.txt"
     echo ""
