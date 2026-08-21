@@ -3304,6 +3304,7 @@ class PlasmallmDriverService(dbus.service.Object):
                     return {"status": "error", "message": f"Invalid action: {action}"}
                 if target_uuid not in self.window_id_map:
                     return {"status": "error", "message": f"Window not found or invalid: {target_uuid}"}
+                target_window_id = target_uuid
                 target_uuid = self.window_id_map[target_uuid]
                 
                 js_geom_assignment = ""
@@ -3323,8 +3324,6 @@ class PlasmallmDriverService(dbus.service.Object):
                         
                         js_geom_assignment = (
                             f"w.frameGeometry = {{ x: {rx}, y: {ry}, width: {rw}, height: {rh} }};"
-                            f" readBack = {{ x: w.frameGeometry.x, y: w.frameGeometry.y,"
-                            f" width: w.frameGeometry.width, height: w.frameGeometry.height }};"
                         )
                     except Exception as e:
                         return {"status": "error", "message": f"Invalid move_resize coordinates: {e}"}
@@ -3335,7 +3334,6 @@ class PlasmallmDriverService(dbus.service.Object):
                 var success = false;
                 var appliedAction = "";
                 var errMsg = "";
-                var readBack = null;
                 for (var i = 0; i < windows.length; ++i) {{
                     var w = windows[i];
                     var uuid_str = "";
@@ -3370,7 +3368,7 @@ class PlasmallmDriverService(dbus.service.Object):
                         break;
                     }}
                 }}
-                callDBus("com.joshuaroman.plasmallm.DesktopDriver", "/com/joshuaroman/plasmallm/DesktopDriver", "com.joshuaroman.plasmallm.DesktopDriver", "ReceiveWindowsInfo", JSON.stringify({{ found: success, applied: appliedAction, error: errMsg, geometry: readBack }}));
+                callDBus("com.joshuaroman.plasmallm.DesktopDriver", "/com/joshuaroman/plasmallm/DesktopDriver", "com.joshuaroman.plasmallm.DesktopDriver", "ReceiveWindowsInfo", JSON.stringify({{ found: success, applied: appliedAction, error: errMsg }}));
                 """
                 
                 self._temp_windows_data = None
@@ -3426,10 +3424,17 @@ class PlasmallmDriverService(dbus.service.Object):
                 if res_status.get("error"):
                     return {"status": "error", "message": res_status["error"]}
 
+                geometry = None
+                if action == "move_resize" and res_status.get("applied") == "move_resize":
+                    for window in self._query_kwin_windows():
+                        if window["uuid"] == target_window_id:
+                            geometry = window["geometry"]
+                            break
+
                 return {
                     "status": "success",
                     "applied": res_status.get("applied", ""),
-                    "geometry": res_status.get("geometry")
+                    "geometry": geometry
                 }
 
             elif method == "read_selection":
