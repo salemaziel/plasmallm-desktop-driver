@@ -2952,21 +2952,7 @@ class PlasmallmDriverService(dbus.service.Object):
                         start_x = self.portal.current_x if self.portal.current_x is not None else (screen_w / 2.0)
                         start_y = self.portal.current_y if self.portal.current_y is not None else (screen_h / 2.0)
 
-                    try:
-                        ndx = float(params["dx"])
-                        ndy = float(params["dy"])
-                    except ValueError:
-                        return {
-                            "status": "error",
-                            "message": "Destination coordinates dx and dy must be numbers",
-                        }
-                    if not (0 <= ndx <= 1000 and 0 <= ndy <= 1000):
-                        return {
-                            "status": "error",
-                            "message": "Destination coordinates dx and dy must be between 0 and 1000",
-                        }
-                    dest_x = (ndx / 1000.0) * screen_w
-                    dest_y = (ndy / 1000.0) * screen_h
+                    dest_x, dest_y = self.resolve_normalized_point(params, "dx", "dy")
                     resolved_path = [(start_x, start_y), (dest_x, dest_y)]
                 else:
                     if not isinstance(raw_path, list) or len(raw_path) < 2:
@@ -2982,23 +2968,7 @@ class PlasmallmDriverService(dbus.service.Object):
                                 "status": "error",
                                 "message": "Each point in 'path' must be a dict containing 'nx' and 'ny'",
                             }
-                        try:
-                            nx = float(pt["nx"])
-                            ny = float(pt["ny"])
-                        except ValueError:
-                            return {
-                                "status": "error",
-                                "message": "Point coordinates must be numbers",
-                            }
-
-                        if not (0 <= nx <= 1000 and 0 <= ny <= 1000):
-                            return {
-                                "status": "error",
-                                "message": "Coordinates must be between 0 and 1000",
-                            }
-
-                        x_val = (nx / 1000.0) * screen_w
-                        y_val = (ny / 1000.0) * screen_h
+                        x_val, y_val = self.resolve_normalized_point(pt, "nx", "ny")
                         resolved_path.append((x_val, y_val))
 
                 button = int(params.get("button", 1))
