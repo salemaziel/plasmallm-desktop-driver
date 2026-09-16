@@ -16,17 +16,19 @@ INSTALL_PY_FILES := \
 	plasmallm-desktop-driver.py \
 	plasmallm-auth-dialog.py \
 	plasmallm-indicator.py \
-	plasmallm-test-applet.py
+	plasmallm-a11y-helper.py \
+	test/plasmallm-test-applet.py
 
 install:
 	@echo "Installing to $(DESTDIR)$(PREFIX)..."
 	@install -d $(DESTDIR)$(PREFIX)
 	@cp -a $(INSTALL_PY_FILES) check_deps.sh requirements.txt README.md $(DESTDIR)$(PREFIX)/
-	@chmod -x $(addprefix $(DESTDIR)$(PREFIX)/,$(INSTALL_PY_FILES))
+	@chmod -x $(addprefix $(DESTDIR)$(PREFIX)/,$(notdir $(INSTALL_PY_FILES)))
 	@chmod +x $(DESTDIR)$(PREFIX)/plasmallm-desktop-driver.py \
 	         $(DESTDIR)$(PREFIX)/plasmallm-test-applet.py \
 	         $(DESTDIR)$(PREFIX)/plasmallm-auth-dialog.py \
 	         $(DESTDIR)$(PREFIX)/plasmallm-indicator.py \
+	         $(DESTDIR)$(PREFIX)/plasmallm-a11y-helper.py \
 	         $(DESTDIR)$(PREFIX)/check_deps.sh
 	@install -d $(DESTDIR)/usr/lib/systemd/user
 	@cat packaging/systemd/plasmallm-desktop-driver.service | \
@@ -49,7 +51,7 @@ install-user:
 		PYTHON_EXEC="/usr/bin/python3"; \
 	fi; \
 	cat packaging/systemd/plasmallm-desktop-driver.service | \
-		sed "s|ExecStart=.*|ExecStart=$$PYTHON_EXEC $(PWD)/plasmallm-desktop-driver.py|" > \
+		sed "s|ExecStart=.*|ExecStart=$$PYTHON_EXEC -u $(PWD)/plasmallm-desktop-driver.py|" > \
 		$(HOME)/.config/systemd/user/plasmallm-desktop-driver.service
 	@systemctl --user daemon-reload
 	@mkdir -p $(HOME)/.local/share/applications

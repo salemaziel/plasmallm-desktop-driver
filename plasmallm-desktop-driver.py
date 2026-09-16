@@ -22,6 +22,7 @@ import random
 import signal
 import argparse
 import queue
+import tempfile
 from typing import Optional, Tuple, List
 
 try:
@@ -63,65 +64,122 @@ def _get_mono_font_path() -> Optional[str]:
     return None
 
 
-def get_focused_accessibility_element() -> Optional[dict]:
-    try:
-        import gi
-        gi.require_version('Atspi', '2.0')
-        from gi.repository import Atspi
-        
-        def find_focused(accessible):
-            if not accessible:
-                return None
-            try:
-                state_set = accessible.get_state_set()
-                if state_set and state_set.contains(Atspi.StateType.FOCUSED):
-                    return accessible
-            except Exception:
-                return None
-            
-            try:
-                count = accessible.get_child_count()
-                for i in range(count):
-                    child = accessible.get_child_at_index(i)
-                    res = find_focused(child)
-                    if res:
-                        return res
-            except Exception:
-                pass
+A11Y_HELPER_SCRIPT = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "plasmallm-a11y-helper.py"
+)
+
+# Wall-clock ceilings for a helper run.  AT-SPI calls are blocking D-Bus round
+# trips into other applications, so a wedged client must not stall the command
+# worker indefinitely.  The focus query runs after every successful command and
+# is kept tighter than the full tree walk.
+A11Y_FOCUS_TIMEOUT = 5.0
+A11Y_TREE_TIMEOUT = 15.0
+
+# After a crash, a timeout, or a system without AT-SPI, stop paying for a
+# process spawn on every single command for a while.
+A11Y_BACKOFF_SECONDS = 60.0
+
+_a11y_lock = threading.Lock()
+_a11y_retry_after = 0.0
+
+
+def _a11y_backoff(reason: str) -> None:
+    global _a11y_retry_after
+    with _a11y_lock:
+        _a11y_retry_after = time.monotonic() + A11Y_BACKOFF_SECONDS
+    print(
+        f"[A11y] {reason}; suspending accessibility queries for "
+        f"{int(A11Y_BACKOFF_SECONDS)}s"
+    )
+
+
+def run_a11y_helper(mode: str, request: dict, timeout: float) -> Optional[dict]:
+    """Run one AT-SPI query in a throwaway subprocess.
+
+    libatspi holds unsynchronised global state and ties its accessibility-bus
+    connection to the GMainContext live at initialisation.  The daemon runs a
+    GLib main loop on the main thread and executes commands on a worker thread,
+    so calling libatspi in-process raced the main loop's dispatch of that same
+    connection and killed the daemon with SIGSEGV.  A segfault is not a Python
+    exception, so the try/except around each AT-SPI call could never contain it.
+
+    Isolating the query means a fault or a hang costs one query.  Losing the
+    daemon would also lose the portal screen-cast session, which cannot be
+    restored without prompting the user for consent again.
+    """
+    def record_failure(reason: str) -> None:
+        if mode != "probe":
+            _a11y_backoff(reason)
+
+    with _a11y_lock:
+        if time.monotonic() < _a11y_retry_after:
             return None
 
-        desktop_count = Atspi.get_desktop_count()
-        for d_idx in range(desktop_count):
-            desktop = Atspi.get_desktop(d_idx)
-            if not desktop:
-                continue
-            app_count = desktop.get_child_count()
-            for a_idx in range(app_count):
-                app = desktop.get_child_at_index(a_idx)
-                if not app:
-                    continue
-                focused = find_focused(app)
-                if focused:
-                    try:
-                        app_name = app.get_name()
-                    except Exception:
-                        app_name = "Unknown"
-                    try:
-                        name = focused.get_name()
-                    except Exception:
-                        name = "Unknown"
-                    try:
-                        role = focused.get_role_name()
-                    except Exception:
-                        role = "Unknown"
-                    return {
-                        "app_name": app_name,
-                        "name": name,
-                        "role": role
-                    }
+    if not os.path.isfile(A11Y_HELPER_SCRIPT):
+        record_failure(f"helper not found at {A11Y_HELPER_SCRIPT}")
+        return None
+
+    try:
+        proc = subprocess.run(  # nosec B603
+            [sys.executable, A11Y_HELPER_SCRIPT, mode],
+            input=json.dumps(request),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        record_failure(f"{mode} query exceeded {timeout:g}s and was killed")
+        return None
+    except FileNotFoundError:
+        record_failure(f"helper not found at {A11Y_HELPER_SCRIPT}")
+        return None
     except Exception as e:
-        print(f"[Daemon] Warning: Failed to query AT-SPI focus: {e}")
+        record_failure(f"could not spawn {mode} query helper: {e}")
+        return None
+
+    stderr = (proc.stderr or "").strip()
+
+    if proc.returncode < 0:
+        # Negative return code means the child died on a signal.  This is the
+        # failure the isolation exists for: report it and keep serving.
+        record_failure(
+            f"{mode} query helper terminated by signal {-proc.returncode} "
+            "(the daemon is unaffected)"
+        )
+        if stderr:
+            print(f"[A11y] helper stderr: {stderr}")
+        return None
+
+    if proc.returncode != 0:
+        print(f"[A11y] Warning: {mode} query helper exited {proc.returncode}")
+        if stderr:
+            print(f"[A11y] helper stderr: {stderr}")
+        return None
+
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError:
+        print(f"[A11y] Warning: unparsable {mode} query response")
+        if stderr:
+            print(f"[A11y] helper stderr: {stderr}")
+        return None
+
+    status = data.get("status")
+    if status == "ok":
+        return data
+    if status == "unavailable":
+        record_failure(f"AT-SPI unavailable: {data.get('message', 'unknown reason')}")
+        return None
+
+    print(f"[A11y] Warning: {mode} query failed: {data.get('message', 'unknown error')}")
     return None
+
+
+def get_focused_accessibility_element() -> Optional[dict]:
+    data = run_a11y_helper("focus", {}, A11Y_FOCUS_TIMEOUT)
+    if not data:
+        return None
+    return data.get("focused_item")
 
 
 # X11 keysym mappings for common keys
@@ -417,6 +475,7 @@ class PortalRemoteDesktop:
             first_stream = streams[0]
             self.stream_id = int(first_stream[0])
             properties = first_stream[1]
+            print(f"[Portal] Start response stream properties: {properties!r}")
 
             physical_w, physical_h = self.width, self.height
             if "size" in properties:
@@ -439,11 +498,12 @@ class PortalRemoteDesktop:
             print("[Portal] Error in start response:", e)
             if self.pending_callback:
                 self.pending_callback(False)
-        print(
-            f"[Portal] Session started successfully! Stream ID: {self.stream_id}, Resolution: {self.width}x{self.height}, Scale Factor: {self.scale_factor}"
-        )
-        if self.pending_callback:
-            self.pending_callback(True)
+        else:
+            print(
+                f"[Portal] Session started successfully! Stream ID: {self.stream_id}, Resolution: {self.width}x{self.height}, Scale Factor: {self.scale_factor}"
+            )
+            if self.pending_callback:
+                self.pending_callback(True)
 
     def close(self):
         # Clean up any pending request signal receivers to avoid leaks
@@ -1455,7 +1515,6 @@ class PlasmallmDriverService(dbus.service.Object):
             self.SessionStatusChanged(False)
 
     def _get_active_window_geometry(self) -> Optional[Tuple[float, float, float, float]]:
-        import tempfile
         import os
         import time
 
@@ -1807,7 +1866,6 @@ class PlasmallmDriverService(dbus.service.Object):
         return x, y
 
     def _query_kwin_windows(self) -> List[dict]:
-        import tempfile
         
         # Clear previous data
         self._temp_windows_data = None
@@ -1851,10 +1909,20 @@ class PlasmallmDriverService(dbus.service.Object):
                         }
                     }
                 } catch(e) {}
-                res.push(w.caption + "|" + w.x + "|" + w.y + "|" + w.width + "|" + w.height + "|" + uuid_str + "|" + isMinimized + "|" + isActive + "|" + onCurrentDesktop);
+                res.push({
+                    title: w.caption,
+                    x: w.x,
+                    y: w.y,
+                    width: w.width,
+                    height: w.height,
+                    uuid: uuid_str,
+                    minimized: isMinimized === "1",
+                    active: isActive === "1",
+                    onCurrentDesktop: onCurrentDesktop === "1"
+                });
             }
         }
-        callDBus("com.joshuaroman.plasmallm.DesktopDriver", "/com/joshuaroman/plasmallm/DesktopDriver", "com.joshuaroman.plasmallm.DesktopDriver", "ReceiveWindowsInfo", res.join("\\n"));
+        callDBus("com.joshuaroman.plasmallm.DesktopDriver", "/com/joshuaroman/plasmallm/DesktopDriver", "com.joshuaroman.plasmallm.DesktopDriver", "ReceiveWindowsInfo", JSON.stringify(res));
         """
         
         script_path = None
@@ -1904,63 +1972,64 @@ class PlasmallmDriverService(dbus.service.Object):
         screen_w = float(self.portal.width)
         screen_h = float(self.portal.height)
         
-        raw_lines = self._temp_windows_data.split("\n")
+        raw_payload = self._temp_windows_data
         self._temp_windows_data = None  # Clear it
-        
-        for line in raw_lines:
-            if not line:
-                continue
-            parts = line.split("|")
-            if len(parts) >= 6:
-                try:
-                    title = parts[0]
-                    wx = float(parts[1])
-                    wy = float(parts[2])
-                    ww = float(parts[3])
-                    wh = float(parts[4])
-                    uuid_val = parts[5]
-                    
-                    is_minimized = parts[6] == "1" if len(parts) > 6 else False
-                    is_active = parts[7] == "1" if len(parts) > 7 else False
-                    on_current_desktop = parts[8] == "1" if len(parts) > 8 else True
-                    
-                    # Calculate normalized bounds
-                    left_nx = max(0, min(1000, int((wx / screen_w) * 1000.0)))
-                    right_nx = max(0, min(1000, int(((wx + ww) / screen_w) * 1000.0)))
-                    top_ny = max(0, min(1000, int((wy / screen_h) * 1000.0)))
-                    bottom_ny = max(0, min(1000, int(((wy + wh) / screen_h) * 1000.0)))
-                    center_nx = max(0, min(1000, int(((wx + ww / 2.0) / screen_w) * 1000.0)))
-                    center_ny = max(0, min(1000, int(((wy + wh / 2.0) / screen_h) * 1000.0)))
-                    
-                    if uuid_val not in self.window_uuid_map:
-                        w_id = f"w{len(self.window_uuid_map) + 1}"
-                        self.window_uuid_map[uuid_val] = w_id
-                        self.window_id_map[w_id] = uuid_val
-                    simple_uuid = self.window_uuid_map[uuid_val]
-                    
-                    windows_list.append({
-                        "title": title,
-                        "uuid": simple_uuid,
-                        "minimized": is_minimized,
-                        "active": is_active,
-                        "on_current_desktop": on_current_desktop,
-                        "geometry": {
-                            "x": wx,
-                            "y": wy,
-                            "width": ww,
-                            "height": wh
-                        },
-                        "normalized_bounds": {
-                            "left_nx": left_nx,
-                            "right_nx": right_nx,
-                            "top_ny": top_ny,
-                            "bottom_ny": bottom_ny,
-                            "center_nx": center_nx,
-                            "center_ny": center_ny
-                        }
-                    })
-                except Exception as parse_e:
-                    print(f"[Daemon] Warning: failed to parse window line '{line}': {parse_e}")
+        try:
+            raw_windows = json.loads(raw_payload)
+        except (TypeError, json.JSONDecodeError) as parse_e:
+            print(f"[Daemon] Warning: failed to parse window payload '{raw_payload[:500]}': {parse_e}")
+            return []
+
+        for window_data in raw_windows:
+            try:
+                title = window_data["title"]
+                wx = float(window_data["x"])
+                wy = float(window_data["y"])
+                ww = float(window_data["width"])
+                wh = float(window_data["height"])
+                uuid_val = window_data["uuid"]
+
+                is_minimized = window_data.get("minimized", False)
+                is_active = window_data.get("active", False)
+                on_current_desktop = window_data.get("onCurrentDesktop", True)
+
+                # Calculate normalized bounds
+                left_nx = max(0, min(1000, int((wx / screen_w) * 1000.0)))
+                right_nx = max(0, min(1000, int(((wx + ww) / screen_w) * 1000.0)))
+                top_ny = max(0, min(1000, int((wy / screen_h) * 1000.0)))
+                bottom_ny = max(0, min(1000, int(((wy + wh) / screen_h) * 1000.0)))
+                center_nx = max(0, min(1000, int(((wx + ww / 2.0) / screen_w) * 1000.0)))
+                center_ny = max(0, min(1000, int(((wy + wh / 2.0) / screen_h) * 1000.0)))
+
+                if uuid_val not in self.window_uuid_map:
+                    w_id = f"w{len(self.window_uuid_map) + 1}"
+                    self.window_uuid_map[uuid_val] = w_id
+                    self.window_id_map[w_id] = uuid_val
+                simple_uuid = self.window_uuid_map[uuid_val]
+
+                windows_list.append({
+                    "title": title,
+                    "uuid": simple_uuid,
+                    "minimized": is_minimized,
+                    "active": is_active,
+                    "on_current_desktop": on_current_desktop,
+                    "geometry": {
+                        "x": wx,
+                        "y": wy,
+                        "width": ww,
+                        "height": wh
+                    },
+                    "normalized_bounds": {
+                        "left_nx": left_nx,
+                        "right_nx": right_nx,
+                        "top_ny": top_ny,
+                        "bottom_ny": bottom_ny,
+                        "center_nx": center_nx,
+                        "center_ny": center_ny
+                    }
+                })
+            except Exception as parse_e:
+                print(f"[Daemon] Warning: failed to parse window record {window_data!r}: {parse_e}")
                     
         return windows_list
 
@@ -1974,101 +2043,91 @@ class PlasmallmDriverService(dbus.service.Object):
                 return w["geometry"]
         return None
 
-    def _get_pruned_accessibility_tree(self) -> List[dict]:
-        res = []
-        try:
-            import gi
-            gi.require_version('Atspi', '2.0')
-            from gi.repository import Atspi
-            
-            target_app_name = None
-            if self.operating_context_uuid:
-                wins = self._query_kwin_windows()
-                for w in wins:
-                    real_uuid = self.window_id_map.get(w["uuid"])
-                    if real_uuid == self.operating_context_uuid:
-                        target_app_name = w["title"]
-                        break
-            
-            screen_w = self.portal.width
-            screen_h = self.portal.height
-            
-            def recurse_elements(accessible, depth=0):
-                if not accessible or depth > 6:
-                    return
-                try:
-                    state_set = accessible.get_state_set()
-                    if state_set and state_set.contains(Atspi.StateType.SHOWING):
-                        role = accessible.get_role_name()
-                        name = accessible.get_name()
-                        
-                        if role in ("push button", "text", "check box", "combo box", "toggle button", "radio button", "menu item", "link", "page tab"):
-                            try:
-                                bbox = accessible.get_extents(Atspi.CoordType.SCREEN)
-                                left_nx = max(0, min(1000, int((bbox.x / screen_w) * 1000.0)))
-                                right_nx = max(0, min(1000, int(((bbox.x + bbox.width) / screen_w) * 1000.0)))
-                                top_ny = max(0, min(1000, int((bbox.y / screen_h) * 1000.0)))
-                                bottom_ny = max(0, min(1000, int(((bbox.y + bbox.height) / screen_h) * 1000.0)))
-                                center_nx = (left_nx + right_nx) // 2
-                                center_ny = (top_ny + bottom_ny) // 2
-                                
-                                if self.operating_context_uuid:
-                                    geom = self._get_operating_context_geometry()
-                                    if geom:
-                                        wx, wy, ww, wh = geom["x"], geom["y"], geom["width"], geom["height"]
-                                        left_nx = max(0, min(1000, int(((bbox.x - wx) / ww) * 1000.0)))
-                                        right_nx = max(0, min(1000, int(((bbox.x + bbox.width - wx) / ww) * 1000.0)))
-                                        top_ny = max(0, min(1000, int(((bbox.y - wy) / wh) * 1000.0)))
-                                        bottom_ny = max(0, min(1000, int(((bbox.y + bbox.height - wy) / wh) * 1000.0)))
-                                        center_nx = (left_nx + right_nx) // 2
-                                        center_ny = (top_ny + bottom_ny) // 2
-                                
-                                res.append({
-                                    "role": role,
-                                    "name": name if name else "",
-                                    "bounds": {
-                                        "left_nx": left_nx,
-                                        "right_nx": right_nx,
-                                        "top_ny": top_ny,
-                                        "bottom_ny": bottom_ny,
-                                        "center_nx": center_nx,
-                                        "center_ny": center_ny
-                                    }
-                                })
-                            except Exception:
-                                pass
-                except Exception:
-                    pass
-                
-                try:
-                    count = accessible.get_child_count()
-                    for i in range(min(count, 50)):
-                        child = accessible.get_child_at_index(i)
-                        recurse_elements(child, depth + 1)
-                except Exception:
-                    pass
+    ACCESSIBILITY_TREE_ROLES = [
+        "push button",
+        "text",
+        "check box",
+        "combo box",
+        "toggle button",
+        "radio button",
+        "menu item",
+        "link",
+        "page tab",
+    ]
 
-            desktop_count = Atspi.get_desktop_count()
-            for d_idx in range(desktop_count):
-                desktop = Atspi.get_desktop(d_idx)
-                if not desktop:
-                    continue
-                app_count = desktop.get_child_count()
-                for a_idx in range(app_count):
-                    app = desktop.get_child_at_index(a_idx)
-                    if not app:
-                        continue
-                    try:
-                        app_name = app.get_name()
-                    except Exception:
-                        app_name = "Unknown"
-                        
-                    if target_app_name and target_app_name.lower() not in app_name.lower() and app_name.lower() not in target_app_name.lower():
-                        continue
-                        
-                    recurse_elements(app)
-        except Exception as e:
-            print(f"[Daemon] Accessibility tree query failed: {e}")
+    def _get_pruned_accessibility_tree(self) -> List[dict]:
+        target_app_name = None
+        if self.operating_context_uuid:
+            wins = self._query_kwin_windows()
+            for w in wins:
+                real_uuid = self.window_id_map.get(w["uuid"])
+                if real_uuid == self.operating_context_uuid:
+                    target_app_name = w["title"]
+                    break
+
+        screen_w = self.portal.width
+        screen_h = self.portal.height
+        if not screen_w or not screen_h:
+            print("[A11y] Warning: screen geometry unknown, skipping tree query")
+            return []
+
+        data = run_a11y_helper(
+            "tree",
+            {
+                "target_app_name": target_app_name,
+                "roles": self.ACCESSIBILITY_TREE_ROLES,
+                "max_depth": 6,
+                "max_children": 50,
+            },
+            A11Y_TREE_TIMEOUT,
+        )
+        if not data:
+            return []
+
+        # The helper reports raw screen pixels; normalisation to the 0-1000
+        # space stays here because it depends on the operating context.  The
+        # context geometry is resolved once instead of once per element - it
+        # costs a KWin script round trip.
+        geom = None
+        if self.operating_context_uuid:
+            geom = self._get_operating_context_geometry()
+        if geom and (not geom.get("width") or not geom.get("height")):
+            geom = None
+
+        res = []
+        for el in data.get("elements", []):
+            try:
+                x = el["x"]
+                y = el["y"]
+                width = el["width"]
+                height = el["height"]
+
+                if geom:
+                    wx, wy, ww, wh = geom["x"], geom["y"], geom["width"], geom["height"]
+                    left_nx = max(0, min(1000, int(((x - wx) / ww) * 1000.0)))
+                    right_nx = max(0, min(1000, int(((x + width - wx) / ww) * 1000.0)))
+                    top_ny = max(0, min(1000, int(((y - wy) / wh) * 1000.0)))
+                    bottom_ny = max(0, min(1000, int(((y + height - wy) / wh) * 1000.0)))
+                else:
+                    left_nx = max(0, min(1000, int((x / screen_w) * 1000.0)))
+                    right_nx = max(0, min(1000, int(((x + width) / screen_w) * 1000.0)))
+                    top_ny = max(0, min(1000, int((y / screen_h) * 1000.0)))
+                    bottom_ny = max(0, min(1000, int(((y + height) / screen_h) * 1000.0)))
+
+                res.append({
+                    "role": el.get("role", ""),
+                    "name": el.get("name", ""),
+                    "bounds": {
+                        "left_nx": left_nx,
+                        "right_nx": right_nx,
+                        "top_ny": top_ny,
+                        "bottom_ny": bottom_ny,
+                        "center_nx": (left_nx + right_nx) // 2,
+                        "center_ny": (top_ny + bottom_ny) // 2,
+                    }
+                })
+            except (KeyError, TypeError, ZeroDivisionError):
+                continue
         return res
 
     def _execute_screenshot_grid(self, max_width: int, rows: int, cols: int, preloaded_img: Optional[Image.Image] = None, save_path: Optional[str] = None) -> dict:
@@ -2897,21 +2956,7 @@ class PlasmallmDriverService(dbus.service.Object):
                         start_x = self.portal.current_x if self.portal.current_x is not None else (screen_w / 2.0)
                         start_y = self.portal.current_y if self.portal.current_y is not None else (screen_h / 2.0)
 
-                    try:
-                        ndx = float(params["dx"])
-                        ndy = float(params["dy"])
-                    except ValueError:
-                        return {
-                            "status": "error",
-                            "message": "Destination coordinates dx and dy must be numbers",
-                        }
-                    if not (0 <= ndx <= 1000 and 0 <= ndy <= 1000):
-                        return {
-                            "status": "error",
-                            "message": "Destination coordinates dx and dy must be between 0 and 1000",
-                        }
-                    dest_x = (ndx / 1000.0) * screen_w
-                    dest_y = (ndy / 1000.0) * screen_h
+                    dest_x, dest_y = self.resolve_normalized_point(params, "dx", "dy")
                     resolved_path = [(start_x, start_y), (dest_x, dest_y)]
                 else:
                     if not isinstance(raw_path, list) or len(raw_path) < 2:
@@ -2927,23 +2972,7 @@ class PlasmallmDriverService(dbus.service.Object):
                                 "status": "error",
                                 "message": "Each point in 'path' must be a dict containing 'nx' and 'ny'",
                             }
-                        try:
-                            nx = float(pt["nx"])
-                            ny = float(pt["ny"])
-                        except ValueError:
-                            return {
-                                "status": "error",
-                                "message": "Point coordinates must be numbers",
-                            }
-
-                        if not (0 <= nx <= 1000 and 0 <= ny <= 1000):
-                            return {
-                                "status": "error",
-                                "message": "Coordinates must be between 0 and 1000",
-                            }
-
-                        x_val = (nx / 1000.0) * screen_w
-                        y_val = (ny / 1000.0) * screen_h
+                        x_val, y_val = self.resolve_normalized_point(pt, "nx", "ny")
                         resolved_path.append((x_val, y_val))
 
                 button = int(params.get("button", 1))
@@ -3149,9 +3178,6 @@ class PlasmallmDriverService(dbus.service.Object):
                     ww = geom["width"]
                     wh = geom["height"]
 
-                    if hasattr(self, "portal") and self.portal:
-                        self.portal.move_mouse(wx + ww / 2.0, wy + wh / 2.0)
-
                     x1 = int((wx / screen_w) * img_w)
                     y1 = int((wy / screen_h) * img_h)
                     x2 = int(((wx + ww) / screen_w) * img_w)
@@ -3164,12 +3190,6 @@ class PlasmallmDriverService(dbus.service.Object):
 
                     if x2 > x1 and y2 > y1:
                         img = img.crop((x1, y1, x2, y2))
-                else:
-                    if hasattr(self, "portal") and self.portal:
-                        screen_w = self.portal.width
-                        screen_h = self.portal.height
-                        self.portal.move_mouse(screen_w / 2.0, screen_h / 2.0)
-
                 scale_factor = getattr(self.portal, "scale_factor", 1.0)
                 if scale_factor > 0:
                     dpi_scale_multiplier = 1.0 / scale_factor
@@ -3251,6 +3271,7 @@ class PlasmallmDriverService(dbus.service.Object):
                     return {"status": "error", "message": f"Invalid action: {action}"}
                 if target_uuid not in self.window_id_map:
                     return {"status": "error", "message": f"Window not found or invalid: {target_uuid}"}
+                target_window_id = target_uuid
                 target_uuid = self.window_id_map[target_uuid]
                 
                 js_geom_assignment = ""
@@ -3268,7 +3289,9 @@ class PlasmallmDriverService(dbus.service.Object):
                         rw = int((nw / 1000.0) * screen_w)
                         rh = int((nh / 1000.0) * screen_h)
                         
-                        js_geom_assignment = f"w.geometry = {{ x: {rx}, y: {ry}, width: {rw}, height: {rh} }};"
+                        js_geom_assignment = (
+                            f"w.frameGeometry = {{ x: {rx}, y: {ry}, width: {rw}, height: {rh} }};"
+                        )
                     except Exception as e:
                         return {"status": "error", "message": f"Invalid move_resize coordinates: {e}"}
 
@@ -3276,6 +3299,8 @@ class PlasmallmDriverService(dbus.service.Object):
                 var windows = workspace.windowList();
                 var targetUuid = "{target_uuid}";
                 var success = false;
+                var appliedAction = "";
+                var errMsg = "";
                 for (var i = 0; i < windows.length; ++i) {{
                     var w = windows[i];
                     var uuid_str = "";
@@ -3285,23 +3310,32 @@ class PlasmallmDriverService(dbus.service.Object):
                         uuid_str = String(w.internalId);
                     }}
                     if (uuid_str === targetUuid) {{
-                        if ("{action}" === "minimize") {{
-                            w.minimized = true;
-                        }} else if ("{action}" === "maximize") {{
-                            w.maximized = true;
-                        }} else if ("{action}" === "restore") {{
-                            w.minimized = false;
-                            w.maximized = false;
-                        }} else if ("{action}" === "close") {{
-                            w.closeWindow();
-                        }} else if ("{action}" === "move_resize") {{
-                            {js_geom_assignment}
-                        }}
                         success = true;
+                        try {{
+                            if ("{action}" === "minimize") {{
+                                w.minimized = true;
+                                appliedAction = "minimize";
+                            }} else if ("{action}" === "maximize") {{
+                                w.setMaximize(true, true);
+                                appliedAction = "maximize";
+                            }} else if ("{action}" === "restore") {{
+                                w.minimized = false;
+                                w.setMaximize(false, false);
+                                appliedAction = "restore";
+                            }} else if ("{action}" === "close") {{
+                                w.closeWindow();
+                                appliedAction = "close";
+                            }} else if ("{action}" === "move_resize") {{
+                                {js_geom_assignment}
+                                appliedAction = "move_resize";
+                            }}
+                        }} catch(e) {{
+                            errMsg = String(e);
+                        }}
                         break;
                     }}
                 }}
-                callDBus("com.joshuaroman.plasmallm.DesktopDriver", "/com/joshuaroman/plasmallm/DesktopDriver", "com.joshuaroman.plasmallm.DesktopDriver", "ReceiveWindowsInfo", success ? "success" : "not_found");
+                callDBus("com.joshuaroman.plasmallm.DesktopDriver", "/com/joshuaroman/plasmallm/DesktopDriver", "com.joshuaroman.plasmallm.DesktopDriver", "ReceiveWindowsInfo", JSON.stringify({{ found: success, applied: appliedAction, error: errMsg }}));
                 """
                 
                 self._temp_windows_data = None
@@ -3344,13 +3378,31 @@ class PlasmallmDriverService(dbus.service.Object):
                 if self._temp_windows_data is None:
                     return {"status": "error", "message": "Failed to apply window action (timeout)"}
                 
-                res_status = self._temp_windows_data.strip()
+                res_payload = self._temp_windows_data.strip()
                 self._temp_windows_data = None
-                
-                if res_status == "success":
-                    return {"status": "success"}
-                else:
+
+                try:
+                    res_status = json.loads(res_payload)
+                except (TypeError, json.JSONDecodeError) as parse_e:
+                    return {"status": "error", "message": f"Invalid KWin action response: {parse_e}"}
+
+                if not res_status.get("found", False):
                     return {"status": "error", "message": f"Window not found: {target_uuid}"}
+                if res_status.get("error"):
+                    return {"status": "error", "message": res_status["error"]}
+
+                geometry = None
+                if action == "move_resize" and res_status.get("applied") == "move_resize":
+                    for window in self._query_kwin_windows():
+                        if window["uuid"] == target_window_id:
+                            geometry = window["geometry"]
+                            break
+
+                return {
+                    "status": "success",
+                    "applied": res_status.get("applied", ""),
+                    "geometry": geometry
+                }
 
             elif method == "read_selection":
                 self.portal.press_key("ctrl+c")
@@ -3553,13 +3605,24 @@ def main():
         sys.exit(0 if success else 1)
 
     if session_bus.name_has_owner("com.joshuaroman.plasmallm.DesktopDriver"):
-        print("[Daemon] Another instance of plasmallm-driver is already running.")
-        success = terminate_existing_instance(session_bus)
-        if not success:
-            sys.exit(1)
+        print(
+            "[Daemon] Error: another instance of plasmallm-driver is already "
+            "running; refusing to terminate it. Run with --terminate to stop "
+            "the existing instance."
+        )
+        sys.exit(77)
 
     portal_controller = PortalRemoteDesktop(session_bus)
     service = PlasmallmDriverService(portal_controller)
+
+    a11y_probe = run_a11y_helper("probe", {}, A11Y_FOCUS_TIMEOUT)
+    if a11y_probe and a11y_probe.get("available"):
+        print("[Daemon] AT-SPI: available")
+    else:
+        print(
+            "[Daemon] AT-SPI: unavailable (toolkit-accessibility=false) — "
+            "accessibility trees will be empty"
+        )
 
     # Do not auto-start portal session on boot anymore since session management is transactional now.
     # However, let's keep portal reference initialized.

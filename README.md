@@ -55,11 +55,11 @@ If you prefer to run the script directly:
 1. Install the required system dependencies:
    - **Fedora/RHEL**:
      ```bash
-     sudo dnf install gstreamer1 gstreamer1-plugins-base pipewire-gstreamer python3-dbus python3-gobject python3-pyside6 python3-pillow
+     sudo dnf install gstreamer1 gstreamer1-plugins-base pipewire-gstreamer python3-dbus python3-dbus-next python3-gobject python3-pyside6 python3-pillow
      ```
    - **Ubuntu/Debian**:
      ```bash
-     sudo apt install gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-pipewire python3-dbus python3-gi python3-pyside6 python3-pillow
+     sudo apt install gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-pipewire python3-dbus python3-dbus-next python3-gi python3-pyside6 python3-pillow
      ```
 
 2. Alternatively, install Python packages via pip:
@@ -93,7 +93,7 @@ systemctl --user enable --now plasmallm-desktop-driver.service
 You can test the daemon's input emulation, portal negotiation, consent dialog, and screenshot functions using the built-in diagnostic applet:
 
 ```bash
-python3 plasmallm-test-applet.py
+python3 test/plasmallm-test-applet.py
 ```
 
 ---
