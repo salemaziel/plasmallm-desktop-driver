@@ -52,12 +52,12 @@ install-user:
 	fi; \
 	cat packaging/systemd/plasmallm-desktop-driver.service | \
 		sed "s|ExecStart=.*|ExecStart=$$PYTHON_EXEC -u $(PWD)/plasmallm-desktop-driver.py|" > \
-		$(HOME)/.config/systemd/user/plasmallm-desktop-driver.service
-	@systemctl --user daemon-reload
-	@mkdir -p $(HOME)/.local/share/applications
-	@cat packaging/com.joshuaroman.plasmallm.DesktopDriver.desktop | \
+		$(HOME)/.config/systemd/user/plasmallm-desktop-driver.service; \
+	mkdir -p $(HOME)/.local/share/applications; \
+	cat packaging/com.joshuaroman.plasmallm.DesktopDriver.desktop | \
 		sed "s|EXEC_PATH|$$PYTHON_EXEC $(PWD)/plasmallm-desktop-driver.py|" > \
 		$(HOME)/.local/share/applications/com.joshuaroman.plasmallm.DesktopDriver.desktop
+	@systemctl --user daemon-reload
 	@chmod 644 $(HOME)/.local/share/applications/com.joshuaroman.plasmallm.DesktopDriver.desktop
 	@echo "User installation complete. Scripts will run from $(PWD)."
 

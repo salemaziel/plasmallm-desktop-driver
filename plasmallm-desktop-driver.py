@@ -2289,10 +2289,6 @@ class PlasmallmDriverService(dbus.service.Object):
                 img = self._get_screenshot_image(window="full")
             orig_w, orig_h = img.size
 
-            if hasattr(self, "portal") and self.portal:
-                self.portal.move_mouse(x + w / 2.0, y + h / 2.0)
-
-
             portal_w = self.portal.width if self.portal.width > 0 else orig_w
             portal_h = self.portal.height if self.portal.height > 0 else orig_h
             screen_w = max(1.0, float(portal_w))
@@ -2789,7 +2785,9 @@ class PlasmallmDriverService(dbus.service.Object):
     def _save_pil_to_file(self, img: Image.Image, filepath: str) -> bool:
         """Save a PIL image to a specific filepath on disk."""
         try:
-            os.makedirs(os.path.dirname(filepath), exist_ok=True)
+            parent = os.path.dirname(filepath)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
             img.convert("RGB").save(filepath, format="JPEG", quality=85)
             return True
         except Exception as e:
@@ -3407,19 +3405,16 @@ class PlasmallmDriverService(dbus.service.Object):
             elif method == "read_selection":
                 self.portal.press_key("ctrl+c")
                 time.sleep(0.150)
-                text = ""
-                try:
-                    res = subprocess.run(["wl-paste", "-n"], capture_output=True, text=True, timeout=1.0)
-                    if res.returncode == 0:
-                        text = res.stdout
-                    else:
-                        res = subprocess.run(["xclip", "-o", "-selection", "clipboard"], capture_output=True, text=True, timeout=1.0)
+                errors = []
+                for cmd in (["wl-paste", "-n"], ["xclip", "-o", "-selection", "clipboard"]):
+                    try:
+                        res = subprocess.run(cmd, capture_output=True, text=True, timeout=1.0)
                         if res.returncode == 0:
-                            text = res.stdout
-                except Exception as e:
-                    print("[Daemon] Failed to read selection clipboard:", e)
-                
-                return {"status": "success", "text": text}
+                            return {"status": "success", "text": res.stdout}
+                        errors.append(f"{cmd[0]} exited with status {res.returncode}")
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        errors.append(f"{cmd[0]}: {exc}")
+                return {"status": "success", "text": "", "clipboard_error": "; ".join(errors)}
 
             else:
                 return {"status": "error", "message": f"Unknown method: {method}"}

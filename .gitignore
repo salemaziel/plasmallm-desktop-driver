@@ -27,7 +27,7 @@ dist/
 plasmallm
 
 # Test/Diagnostic files
-test_*
+/test_*
 ruff_output.txt
 bandit_output.txt
 

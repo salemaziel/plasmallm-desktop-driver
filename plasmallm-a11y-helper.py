@@ -245,7 +245,7 @@ def _query_tree(Atspi, request):
             if not app:
                 continue
             try:
-                app_name = app.get_name()
+                app_name = app.get_name() or ""
             except Exception:
                 app_name = "Unknown"
 
@@ -256,8 +256,11 @@ def _query_tree(Atspi, request):
 
             if (
                 target_app_name
-                and target_app_name.lower() not in app_name.lower()
-                and app_name.lower() not in target_app_name.lower()
+                and (
+                    not app_name.strip()
+                    or (target_app_name.lower() not in app_name.lower()
+                        and app_name.lower() not in target_app_name.lower())
+                )
             ):
                 continue
 
