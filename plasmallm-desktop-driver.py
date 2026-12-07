@@ -90,21 +90,28 @@ A11Y_TREE_TIMEOUT = 15.0
 A11Y_BACKOFF_SECONDS = 60.0
 
 _a11y_lock = threading.Lock()
-_a11y_retry_after = 0.0
+# Per-mode deadlines: a hung "focus" query must not suppress "tree" queries.
+_a11y_retry_after = {"focus": 0.0, "tree": 0.0}
+_a11y_last_reason = {"focus": "", "tree": ""}
 
 
-def _a11y_backoff(reason: str) -> None:
-    global _a11y_retry_after
+def _a11y_backoff(reason: str, modes: Tuple[str, ...]) -> None:
+    deadline = time.monotonic() + A11Y_BACKOFF_SECONDS
     with _a11y_lock:
-        _a11y_retry_after = time.monotonic() + A11Y_BACKOFF_SECONDS
+        for m in modes:
+            _a11y_retry_after[m] = deadline
+            _a11y_last_reason[m] = reason
     print(
-        f"[A11y] {reason}; suspending accessibility queries for "
+        f"[A11y] {reason}; suspending {'/'.join(modes)} accessibility queries for "
         f"{int(A11Y_BACKOFF_SECONDS)}s"
     )
 
 
-def run_a11y_helper(mode: str, request: dict, timeout: float) -> Optional[dict]:
+def run_a11y_helper(mode: str, request: dict, timeout: float) -> Tuple[Optional[dict], str]:
     """Run one AT-SPI query in a throwaway subprocess.
+
+    Returns (data, error_reason).  data is the helper's response dict when the
+    query succeeded, otherwise None with a short human-readable reason.
 
     libatspi holds unsynchronised global state and ties its accessibility-bus
     connection to the GMainContext live at initialisation.  The daemon runs a
@@ -117,17 +124,25 @@ def run_a11y_helper(mode: str, request: dict, timeout: float) -> Optional[dict]:
     daemon would also lose the portal screen-cast session, which cannot be
     restored without prompting the user for consent again.
     """
-    def record_failure(reason: str) -> None:
-        if mode != "probe":
-            _a11y_backoff(reason)
+    def fail(reason: str, backoff: Tuple[str, ...] = ()) -> Tuple[None, str]:
+        if mode != "probe" and backoff:
+            _a11y_backoff(reason, backoff)
+        return None, reason
 
-    with _a11y_lock:
-        if time.monotonic() < _a11y_retry_after:
-            return None
+    if mode in _a11y_retry_after:
+        with _a11y_lock:
+            remaining = _a11y_retry_after[mode] - time.monotonic()
+            last = _a11y_last_reason[mode]
+        if remaining > 0:
+            return None, f"accessibility {mode} queries suspended for {int(remaining)}s after: {last}"
+
+    # A crash or timeout only suspends the mode that failed; a missing
+    # AT-SPI suspends both because no query can succeed.
+    own = (mode,) if mode in _a11y_retry_after else ()
+    both = tuple(_a11y_retry_after)
 
     if not os.path.isfile(A11Y_HELPER_SCRIPT):
-        record_failure(f"helper not found at {A11Y_HELPER_SCRIPT}")
-        return None
+        return fail(f"helper not found at {A11Y_HELPER_SCRIPT}", both)
 
     try:
         proc = subprocess.run(  # nosec B603
@@ -138,33 +153,30 @@ def run_a11y_helper(mode: str, request: dict, timeout: float) -> Optional[dict]:
             timeout=timeout,
         )
     except subprocess.TimeoutExpired:
-        record_failure(f"{mode} query exceeded {timeout:g}s and was killed")
-        return None
+        return fail(f"{mode} query exceeded {timeout:g}s and was killed", own)
     except FileNotFoundError:
-        record_failure(f"helper not found at {A11Y_HELPER_SCRIPT}")
-        return None
+        return fail(f"helper not found at {A11Y_HELPER_SCRIPT}", both)
     except Exception as e:
-        record_failure(f"could not spawn {mode} query helper: {e}")
-        return None
+        return fail(f"could not spawn {mode} query helper: {e}", own)
 
     stderr = (proc.stderr or "").strip()
 
     if proc.returncode < 0:
         # Negative return code means the child died on a signal.  This is the
         # failure the isolation exists for: report it and keep serving.
-        record_failure(
-            f"{mode} query helper terminated by signal {-proc.returncode} "
-            "(the daemon is unaffected)"
-        )
         if stderr:
             print(f"[A11y] helper stderr: {stderr}")
-        return None
+        return fail(
+            f"{mode} query helper terminated by signal {-proc.returncode} "
+            "(the daemon is unaffected)",
+            own,
+        )
 
     if proc.returncode != 0:
         print(f"[A11y] Warning: {mode} query helper exited {proc.returncode}")
         if stderr:
             print(f"[A11y] helper stderr: {stderr}")
-        return None
+        return None, f"{mode} query helper exited {proc.returncode}"
 
     try:
         data = json.loads(proc.stdout)
@@ -172,21 +184,21 @@ def run_a11y_helper(mode: str, request: dict, timeout: float) -> Optional[dict]:
         print(f"[A11y] Warning: unparsable {mode} query response")
         if stderr:
             print(f"[A11y] helper stderr: {stderr}")
-        return None
+        return None, f"unparsable {mode} query response"
 
     status = data.get("status")
     if status == "ok":
-        return data
+        return data, ""
     if status == "unavailable":
-        record_failure(f"AT-SPI unavailable: {data.get('message', 'unknown reason')}")
-        return None
+        return fail(f"AT-SPI unavailable: {data.get('message', 'unknown reason')}", both)
 
-    print(f"[A11y] Warning: {mode} query failed: {data.get('message', 'unknown error')}")
-    return None
+    message = data.get("message", "unknown error")
+    print(f"[A11y] Warning: {mode} query failed: {message}")
+    return None, f"{mode} query failed: {message}"
 
 
 def get_focused_accessibility_element() -> Optional[dict]:
-    data = run_a11y_helper("focus", {}, A11Y_FOCUS_TIMEOUT)
+    data, _reason = run_a11y_helper("focus", {}, A11Y_FOCUS_TIMEOUT)
     if not data:
         return None
     return data.get("focused_item")
@@ -1121,6 +1133,34 @@ class SessionRequest:
     auth_proc: Optional[subprocess.Popen] = None
 
 
+class _KWinRequest:
+    """One in-flight KWin script call, matched to its reply by req_id."""
+
+    def __init__(self):
+        self.req_id = uuid.uuid4().hex
+        self.event = threading.Event()
+        self.payload = None
+
+
+_UNSET = object()
+
+# Commands that move the pointer or inject input relative to the operating
+# context.  They are rejected while the context is lost or stale.
+POINTER_METHODS = ("click", "move", "move_mouse", "drag", "fill_text", "scroll")
+# Commands that inject no input, so a window list fetched before running them
+# is still accurate for windows_summary afterwards.
+NO_INPUT_METHODS = ("get_desktop_state", "set_operating_context", "reset_context")
+
+KWIN_DBUS_PREAMBLE = (
+    'function __plasmallm_reply(payload) {\n'
+    '    callDBus("com.joshuaroman.plasmallm.DesktopDriver", '
+    '"/com/joshuaroman/plasmallm/DesktopDriver", '
+    '"com.joshuaroman.plasmallm.DesktopDriver", "ReceiveWindowsInfo", '
+    'JSON.stringify({req_id: __plasmallm_req_id, payload: payload}));\n'
+    '}\n'
+)
+
+
 class PlasmallmDriverService(dbus.service.Object):
     def __init__(self, portal_controller):
         self.portal = portal_controller
@@ -1128,7 +1168,8 @@ class PlasmallmDriverService(dbus.service.Object):
         self.session_pending = False
         self.token = ""
         self.owner_pid = ""
-        self._temp_windows_data = None
+        self._kwin_lock = threading.Lock()
+        self._kwin_pending = None
         self.owner_name = ""
         self.owner_app_name = ""
         self.session_started_at = 0
@@ -1144,9 +1185,23 @@ class PlasmallmDriverService(dbus.service.Object):
         self._reap_threads = []
         self.loop = None
         self.whitelist = set()
-        self.operating_context_uuid = None
+        # Operating context.  All fields are guarded by context_lock.  Window
+        # queries run only on the worker thread; the GLib main loop (session
+        # stop) resets this state without ever calling KWin.
+        self.context_lock = threading.RLock()
+        self.operating_context_type = "global"  # global | window | region | lost
+        self.operating_context_uuid = None  # real KWin uuid, window contexts only
+        self.operating_context_region = None
+        self.operating_context_geometry = None  # logical px {x, y, width, height}
+        self.operating_context_generation = 0
+        self.operating_context_fingerprint = None
+        self.operating_context_target = None  # pid / class / name / title of the window
         self.window_id_map = {}
         self.window_uuid_map = {}
+        self._cmd_snapshot = _UNSET
+        self._cmd_snapshot_is_post = False
+        self._cmd_query_failed = False
+        self._cmd_context_changed = False
 
         self.command_queue = queue.Queue()
         self.command_lock = threading.Lock()
@@ -1215,7 +1270,19 @@ class PlasmallmDriverService(dbus.service.Object):
         "com.joshuaroman.plasmallm.DesktopDriver", in_signature="s", out_signature=""
     )
     def ReceiveWindowsInfo(self, data):
-        self._temp_windows_data = str(data)
+        # Runs on the GLib main loop: no KWin calls, no waiting.  A reply is
+        # accepted only if it carries the req_id of the request in flight.
+        try:
+            msg = json.loads(str(data))
+        except ValueError:
+            print("[Daemon] Ignoring unparsable ReceiveWindowsInfo payload")
+            return
+        pending = self._kwin_pending
+        if not isinstance(msg, dict) or pending is None or msg.get("req_id") != pending.req_id:
+            print("[Daemon] Ignoring ReceiveWindowsInfo reply with no matching request id")
+            return
+        pending.payload = msg.get("payload")
+        pending.event.set()
 
     @dbus.service.method(
         "com.joshuaroman.plasmallm.DesktopDriver", in_signature="", out_signature="b"
@@ -1541,6 +1608,7 @@ class PlasmallmDriverService(dbus.service.Object):
         self.owner_pid = ""
         self.owner_name = ""
         self.owner_app_name = ""
+        self._reset_context_state()
         return procs
 
     def _cancel_challenger(self, reason):
@@ -1601,80 +1669,98 @@ class PlasmallmDriverService(dbus.service.Object):
         if close_portal:
             self.session_bus.flush()
 
-    def _get_active_window_geometry(self) -> Optional[Tuple[float, float, float, float]]:
-        import os
-        import time
+    def _reset_context_state(self):
+        """Back to the global context.  Never touches KWin, so the GLib main
+        loop (stop_session_impl) can call it."""
+        with self.context_lock:
+            self.operating_context_type = "global"
+            self.operating_context_uuid = None
+            self.operating_context_region = None
+            self.operating_context_geometry = None
+            self.operating_context_fingerprint = None
+            self.operating_context_target = None
+            self.operating_context_generation += 1
 
-        self._temp_windows_data = None
-        js_code = """
-        var w = workspace.activeWindow;
-        if (w && w.normalWindow) {
-            var uuid_str = "";
-            try {
-                uuid_str = w.internalId.toString();
-            } catch(e) {
-                uuid_str = String(w.internalId);
-            }
-            callDBus("com.joshuaroman.plasmallm.DesktopDriver", "/com/joshuaroman/plasmallm/DesktopDriver", "com.joshuaroman.plasmallm.DesktopDriver", "ReceiveWindowsInfo", w.x + "|" + w.y + "|" + w.width + "|" + w.height + "|" + uuid_str);
-        } else {
-            callDBus("com.joshuaroman.plasmallm.DesktopDriver", "/com/joshuaroman/plasmallm/DesktopDriver", "com.joshuaroman.plasmallm.DesktopDriver", "ReceiveWindowsInfo", "none");
-        }
+    def _run_kwin_script(self, script_name, js_body, timeout=1.5):
+        """Run a throwaway KWin script and return its payload, or None.
+
+        js_body calls __plasmallm_reply(value) exactly once.  The reply comes
+        back through ReceiveWindowsInfo wrapped with this call's req_id, so a
+        late reply from an earlier, timed-out script is ignored instead of
+        being taken for this one.  Must never run on the GLib main loop: the
+        reply is delivered by that loop and waiting for it there would
+        deadlock.
         """
-
-        script_path = None
-        try:
-            with tempfile.NamedTemporaryFile(suffix=".js", mode="w", delete=False) as f:
-                f.write(js_code)
-                script_path = f.name
-
-            scripting_obj = self.session_bus.get_object('org.kde.KWin', '/Scripting')
-            scripting_iface = dbus.Interface(scripting_obj, 'org.kde.kwin.Scripting')
-
-            script_id = scripting_iface.loadScript(script_path, "kwin_get_active_window_temp", signature='ss')
-
-            script_obj_path = f"/Scripting/Script{script_id}"
-            script_obj = self.session_bus.get_object('org.kde.KWin', script_obj_path)
-            script_iface = dbus.Interface(script_obj, 'org.kde.kwin.Script')
-
-            script_iface.run()
-
-            # Wait up to 1.5 seconds for D-Bus call to ReceiveWindowsInfo
-            for _ in range(30):
-                if self._temp_windows_data is not None:
-                    break
-                time.sleep(0.05)
-        except Exception as e:
-            print(f"[Screenshot] KWin active window query failed: {e}")
+        if threading.current_thread() is threading.main_thread():
+            print("[Daemon] Refusing to run a KWin script on the main thread")
             return None
-        finally:
-            if script_path:
-                try:
-                    scripting_iface.unloadScript("kwin_get_active_window_temp")
-                except Exception:
-                    pass
-                if os.path.exists(script_path):
+
+        with self._kwin_lock:
+            request = _KWinRequest()
+            self._kwin_pending = request
+            plugin_name = f"{script_name}_{request.req_id[:12]}"
+            source = (
+                f'var __plasmallm_req_id = "{request.req_id}";\n'
+                + KWIN_DBUS_PREAMBLE
+                + js_body
+            )
+            script_path = None
+            scripting_iface = None
+            loaded = False
+            try:
+                with tempfile.NamedTemporaryFile(suffix=".js", mode="w", delete=False) as f:
+                    f.write(source)
+                    script_path = f.name
+
+                scripting_obj = self.session_bus.get_object('org.kde.KWin', '/Scripting')
+                scripting_iface = dbus.Interface(scripting_obj, 'org.kde.kwin.Scripting')
+                script_id = scripting_iface.loadScript(script_path, plugin_name, signature='ss')
+                loaded = True
+
+                script_obj = self.session_bus.get_object('org.kde.KWin', f"/Scripting/Script{script_id}")
+                dbus.Interface(script_obj, 'org.kde.kwin.Script').run()
+
+                if not request.event.wait(timeout):
+                    print(f"[Daemon] KWin script {script_name} gave no reply within {timeout:g}s")
+                    return None
+                return request.payload
+            except Exception as e:
+                print(f"[Daemon] KWin script {script_name} failed: {e}")
+                return None
+            finally:
+                self._kwin_pending = None
+                if loaded and scripting_iface is not None:
+                    try:
+                        scripting_iface.unloadScript(plugin_name)
+                    except Exception:
+                        pass
+                if script_path and os.path.exists(script_path):
                     try:
                         os.remove(script_path)
                     except OSError:
                         pass
 
-        data = self._temp_windows_data
-        self._temp_windows_data = None  # Reset
-
-        if not data or data.strip() == "none":
+    def _get_active_window_geometry(self) -> Optional[Tuple[float, float, float, float]]:
+        js_body = """
+        var w = workspace.activeWindow;
+        if (w && w.normalWindow) {
+            __plasmallm_reply({found: true, x: w.x, y: w.y, width: w.width, height: w.height});
+        } else {
+            __plasmallm_reply({found: false});
+        }
+        """
+        data = self._run_kwin_script("kwin_get_active_window", js_body)
+        if not isinstance(data, dict) or not data.get("found"):
             return None
-
-        parts = data.strip().split("|")
-        if len(parts) >= 4:
-            try:
-                wx = float(parts[0])
-                wy = float(parts[1])
-                ww = float(parts[2])
-                wh = float(parts[3])
-                return (wx, wy, ww, wh)
-            except ValueError:
-                pass
-        return None
+        try:
+            return (
+                float(data["x"]),
+                float(data["y"]),
+                float(data["width"]),
+                float(data["height"]),
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
 
     def _crop_cursor_region(self, img: Image.Image) -> Image.Image:
         curr_x = self.portal.current_x
@@ -1913,6 +1999,9 @@ class PlasmallmDriverService(dbus.service.Object):
         except Exception as e:
             return {"status": "error", "message": f"Screenshot failed: {str(e)}"}
 
+    def _context_active(self) -> bool:
+        return self.operating_context_type in ("window", "region")
+
     def resolve_normalized_point(self, params: dict, nx_key: str, ny_key: str) -> Tuple[int, int]:
         if nx_key not in params or ny_key not in params:
             raise ValueError(
@@ -1932,11 +2021,15 @@ class PlasmallmDriverService(dbus.service.Object):
                 f"Normalized coordinates {nx_key} and {ny_key} must be between 0 and 1000"
             )
 
-        if self.operating_context_uuid:
-            geom = self._get_operating_context_geometry()
+        if self.operating_context_type == "lost":
+            raise ValueError(
+                "The operating context was lost; call set_operating_context or reset_context."
+            )
+        geom = self._get_operating_context_geometry()
+        if self._context_active():
             if not geom:
                 raise ValueError(
-                    f"Active operating context window (UUID: {self.operating_context_uuid}) was not found."
+                    f"Operating context ({self.operating_context_type}) has no known geometry."
                 )
             wx, wy, ww, wh = geom["x"], geom["y"], geom["width"], geom["height"]
             x = int(wx + (nx / 1000.0) * ww)
@@ -1948,135 +2041,143 @@ class PlasmallmDriverService(dbus.service.Object):
             y = int((ny / 1000.0) * screen_h)
         return x, y
 
-    def _query_kwin_windows(self) -> List[dict]:
-        
-        # Clear previous data
-        self._temp_windows_data = None
-        
-        # Write JS code to temporary file
-        js_code = """
+    # KWin Window properties, in classification order.  popupWindow comes
+    # first: KWin 6 sets it on Wayland xdg_popup surfaces, whose popupMenu
+    # flag is often false.
+    KWIN_WINDOW_TYPES = [
+        ("popupWindow", "popup"),
+        ("normalWindow", "normal"),
+        ("dialog", "dialog"),
+        ("popupMenu", "popupMenu"),
+        ("dropdownMenu", "dropdownMenu"),
+        ("menu", "menu"),
+        ("tooltip", "tooltip"),
+        ("notification", "notification"),
+        ("onScreenDisplay", "onScreenDisplay"),
+        ("dock", "dock"),
+        ("splash", "splash"),
+    ]
+
+    def _kwin_windows_js(self) -> str:
+        type_checks = "\n".join(
+            f'            if (flag(w, "{prop}")) return "{label}";'
+            for prop, label in self.KWIN_WINDOW_TYPES
+        )
+        return """
+        function flag(w, n) { try { return !!w[n]; } catch (e) { return false; } }
+        function text(w, n) {
+            try {
+                var v = w[n];
+                return (v === undefined || v === null) ? "" : String(v);
+            } catch (e) { return ""; }
+        }
+        function windowType(w) {
+""" + type_checks + """
+            return "other";
+        }
         var windows = workspace.windowList();
         var res = [];
         var activeWin = null;
         try {
             activeWin = workspace.activeWindow;
-        } catch(e) {
-            try {
-                activeWin = workspace.activeClient;
-            } catch(e2) {}
+        } catch (e) {
+            try { activeWin = workspace.activeClient; } catch (e2) {}
         }
         for (var i = 0; i < windows.length; ++i) {
             var w = windows[i];
-            if (w.normalWindow) {
-                var uuid_str = "";
-                try {
-                    uuid_str = w.internalId.toString();
-                } catch(e) {
-                    uuid_str = String(w.internalId);
-                }
-                var isMinimized = w.minimized ? "1" : "0";
-                var isActive = (activeWin && w.internalId === activeWin.internalId) ? "1" : "0";
-                var onCurrentDesktop = "1";
-                try {
-                    if (!w.onAllDesktops) {
-                        if (workspace.currentDesktop && w.desktops) {
-                            onCurrentDesktop = "0";
-                            for (var j = 0; j < w.desktops.length; j++) {
-                                if (w.desktops[j] === workspace.currentDesktop) {
-                                    onCurrentDesktop = "1";
-                                    break;
-                                }
+            var uuid_str = "";
+            try { uuid_str = w.internalId.toString(); } catch (e) { uuid_str = String(w.internalId); }
+            var isActive = false;
+            try { isActive = !!(activeWin && w.internalId === activeWin.internalId); } catch (e) {}
+            var onCurrentDesktop = true;
+            try {
+                if (!w.onAllDesktops) {
+                    if (workspace.currentDesktop && w.desktops) {
+                        onCurrentDesktop = false;
+                        for (var j = 0; j < w.desktops.length; j++) {
+                            if (w.desktops[j] === workspace.currentDesktop) {
+                                onCurrentDesktop = true;
+                                break;
                             }
-                        } else if (w.desktop !== undefined) {
-                            onCurrentDesktop = (w.desktop === workspace.currentDesktop || w.desktop === -1) ? "1" : "0";
                         }
+                    } else if (w.desktop !== undefined) {
+                        onCurrentDesktop = (w.desktop === workspace.currentDesktop || w.desktop === -1);
                     }
-                } catch(e) {}
-                res.push({
-                    title: w.caption,
-                    x: w.x,
-                    y: w.y,
-                    width: w.width,
-                    height: w.height,
-                    uuid: uuid_str,
-                    minimized: isMinimized === "1",
-                    active: isActive === "1",
-                    onCurrentDesktop: onCurrentDesktop === "1"
-                });
-            }
+                }
+            } catch (e) {}
+            var pid = -1;
+            try { pid = Number(w.pid); } catch (e) {}
+            res.push({
+                title: text(w, "caption"),
+                x: w.x,
+                y: w.y,
+                width: w.width,
+                height: w.height,
+                uuid: uuid_str,
+                normal: flag(w, "normalWindow"),
+                windowType: windowType(w),
+                minimized: flag(w, "minimized"),
+                active: isActive,
+                onCurrentDesktop: onCurrentDesktop,
+                pid: pid,
+                resourceClass: text(w, "resourceClass"),
+                resourceName: text(w, "resourceName")
+            });
         }
-        callDBus("com.joshuaroman.plasmallm.DesktopDriver", "/com/joshuaroman/plasmallm/DesktopDriver", "com.joshuaroman.plasmallm.DesktopDriver", "ReceiveWindowsInfo", JSON.stringify(res));
+        __plasmallm_reply(res);
         """
-        
-        script_path = None
-        script_id = None
-        try:
-            with tempfile.NamedTemporaryFile(suffix=".js", mode="w", delete=False) as f:
-                f.write(js_code)
-                script_path = f.name
-                
-            # Load and run script using our session bus
-            scripting_obj = self.session_bus.get_object('org.kde.KWin', '/Scripting')
-            scripting_iface = dbus.Interface(scripting_obj, 'org.kde.kwin.Scripting')
-            
-            script_id = scripting_iface.loadScript(script_path, "kwin_get_windows_temp", signature='ss')
-            
-            script_obj_path = f"/Scripting/Script{script_id}"
-            script_obj = self.session_bus.get_object('org.kde.KWin', script_obj_path)
-            script_iface = dbus.Interface(script_obj, 'org.kde.kwin.Script')
-            
-            # Run script
-            script_iface.run()
-            
-            # Wait up to 1.5 seconds for D-Bus call to ReceiveWindowsInfo
-            for _ in range(30):
-                if self._temp_windows_data is not None:
-                    break
-                time.sleep(0.05)
-        except Exception as e:
-            print(f"[Daemon] KWin query failed: {e}")
-            return []
-        finally:
-            if script_id is not None:
-                try:
-                    scripting_iface.unloadScript("kwin_get_windows_temp")
-                except Exception:
-                    pass
-            if script_path and os.path.exists(script_path):
-                try:
-                    os.remove(script_path)
-                except OSError:
-                    pass
 
-        if self._temp_windows_data is None:
-            return []
-        
-        windows_list = []
-        screen_w = float(self.portal.width)
-        screen_h = float(self.portal.height)
-        
-        raw_payload = self._temp_windows_data
-        self._temp_windows_data = None  # Clear it
-        try:
-            raw_windows = json.loads(raw_payload)
-        except (TypeError, json.JSONDecodeError) as parse_e:
-            print(f"[Daemon] Warning: failed to parse window payload '{raw_payload[:500]}': {parse_e}")
-            return []
+    def _query_kwin_windows(self) -> Optional[Tuple[List[dict], List[dict]]]:
+        """One KWin round trip.  Returns (normal_windows, all_windows), or None
+        when the query failed (no reply, D-Bus error, unparseable payload).
+
+        None means "unknown", never "no windows".  normal_windows is what the
+        model sees and the only list that gets short ids; all_windows also has
+        popups, menus, docks and so on, for region fingerprints and pid lookup.
+        """
+        raw_windows = self._run_kwin_script("kwin_get_windows", self._kwin_windows_js())
+        if not isinstance(raw_windows, list):
+            return None
+
+        normal_list = []
+        all_list = []
+        screen_w = float(self.portal.width) or 1.0
+        screen_h = float(self.portal.height) or 1.0
 
         for window_data in raw_windows:
             try:
-                title = window_data["title"]
                 wx = float(window_data["x"])
                 wy = float(window_data["y"])
                 ww = float(window_data["width"])
                 wh = float(window_data["height"])
                 uuid_val = window_data["uuid"]
+                is_normal = bool(window_data.get("normal", False))
+                try:
+                    pid = int(window_data.get("pid", -1))
+                except (TypeError, ValueError):
+                    pid = -1
 
-                is_minimized = window_data.get("minimized", False)
-                is_active = window_data.get("active", False)
-                on_current_desktop = window_data.get("onCurrentDesktop", True)
+                entry = {
+                    "title": window_data.get("title", ""),
+                    "uuid": uuid_val,
+                    "windowType": window_data.get("windowType", "other"),
+                    "minimized": window_data.get("minimized", False),
+                    "active": window_data.get("active", False),
+                    "on_current_desktop": window_data.get("onCurrentDesktop", True),
+                    "pid": pid,
+                    "resource_class": window_data.get("resourceClass", ""),
+                    "resource_name": window_data.get("resourceName", ""),
+                    "geometry": {"x": wx, "y": wy, "width": ww, "height": wh},
+                }
+                all_list.append(entry)
+                if not is_normal:
+                    continue
 
-                # Calculate normalized bounds
+                if uuid_val not in self.window_uuid_map:
+                    w_id = f"w{len(self.window_uuid_map) + 1}"
+                    self.window_uuid_map[uuid_val] = w_id
+                    self.window_id_map[w_id] = uuid_val
+
                 left_nx = max(0, min(1000, int((wx / screen_w) * 1000.0)))
                 right_nx = max(0, min(1000, int(((wx + ww) / screen_w) * 1000.0)))
                 top_ny = max(0, min(1000, int((wy / screen_h) * 1000.0)))
@@ -2084,46 +2185,166 @@ class PlasmallmDriverService(dbus.service.Object):
                 center_nx = max(0, min(1000, int(((wx + ww / 2.0) / screen_w) * 1000.0)))
                 center_ny = max(0, min(1000, int(((wy + wh / 2.0) / screen_h) * 1000.0)))
 
-                if uuid_val not in self.window_uuid_map:
-                    w_id = f"w{len(self.window_uuid_map) + 1}"
-                    self.window_uuid_map[uuid_val] = w_id
-                    self.window_id_map[w_id] = uuid_val
-                simple_uuid = self.window_uuid_map[uuid_val]
-
-                windows_list.append({
-                    "title": title,
-                    "uuid": simple_uuid,
-                    "minimized": is_minimized,
-                    "active": is_active,
-                    "on_current_desktop": on_current_desktop,
-                    "geometry": {
-                        "x": wx,
-                        "y": wy,
-                        "width": ww,
-                        "height": wh
-                    },
-                    "normalized_bounds": {
-                        "left_nx": left_nx,
-                        "right_nx": right_nx,
-                        "top_ny": top_ny,
-                        "bottom_ny": bottom_ny,
-                        "center_nx": center_nx,
-                        "center_ny": center_ny
-                    }
-                })
+                normal_entry = dict(entry)
+                normal_entry["uuid"] = self.window_uuid_map[uuid_val]
+                normal_entry["normalized_bounds"] = {
+                    "left_nx": left_nx,
+                    "right_nx": right_nx,
+                    "top_ny": top_ny,
+                    "bottom_ny": bottom_ny,
+                    "center_nx": center_nx,
+                    "center_ny": center_ny,
+                }
+                normal_list.append(normal_entry)
             except Exception as parse_e:
                 print(f"[Daemon] Warning: failed to parse window record {window_data!r}: {parse_e}")
-                    
-        return windows_list
+
+        return normal_list, all_list
+
+    @staticmethod
+    def _geometry_key(geom):
+        return tuple(int(round(float(geom[k]))) for k in ("x", "y", "width", "height"))
+
+    def _region_fingerprint(self, region_geom, all_windows):
+        """Which visible windows overlap the region, and which one has focus.
+
+        Taken from all_windows: a popup or modal dialog is not a normal window,
+        so the normal-only list could never see the thing that went stale.
+        """
+        rx, ry = region_geom["x"], region_geom["y"]
+        rx2, ry2 = rx + region_geom["width"], ry + region_geom["height"]
+        active = ""
+        overlapping = []
+        for w in all_windows:
+            if w.get("active"):
+                active = w["uuid"]
+            if w.get("minimized") or not w.get("on_current_desktop", True):
+                continue
+            g = w["geometry"]
+            if g["x"] < rx2 and g["x"] + g["width"] > rx and g["y"] < ry2 and g["y"] + g["height"] > ry:
+                overlapping.append((w["uuid"], w.get("windowType", ""), *self._geometry_key(g)))
+        return (active, tuple(sorted(overlapping)))
+
+    def _apply_snapshot(self, snapshot) -> bool:
+        """Fold a successful window list into the operating context.
+
+        Returns True if the context's geometry or fingerprint changed (or the
+        window vanished).  A failed query (None) never reaches here.
+        """
+        normal_list, all_list = snapshot
+        with self.context_lock:
+            ctx = self.operating_context_type
+            changed = False
+            if ctx == "window":
+                match = None
+                for w in all_list:
+                    if w["uuid"] == self.operating_context_uuid:
+                        match = w
+                        break
+                if match is None:
+                    self.operating_context_type = "lost"
+                    self.operating_context_geometry = None
+                    self.operating_context_generation += 1
+                    print("[Daemon] Operating context window is gone; context is now lost.")
+                    return True
+                new_geom = dict(match["geometry"])
+                old_geom = self.operating_context_geometry
+                if old_geom is None or self._geometry_key(old_geom) != self._geometry_key(new_geom):
+                    self.operating_context_geometry = new_geom
+                    self.operating_context_generation += 1
+                    changed = True
+                self.operating_context_target = {
+                    "pid": match["pid"],
+                    "resource_class": match["resource_class"],
+                    "resource_name": match["resource_name"],
+                    "title": match["title"],
+                }
+            elif ctx == "region" and self.operating_context_geometry:
+                fp = self._region_fingerprint(self.operating_context_geometry, all_list)
+                if self.operating_context_fingerprint != fp:
+                    self.operating_context_fingerprint = fp
+                    self.operating_context_generation += 1
+                    changed = True
+            return changed
+
+    def _snapshot(self, force: bool = False, post: bool = False):
+        """The window list for this command: (normal, all) or None on failure.
+
+        Cached for the duration of one command so a command never queries KWin
+        twice before it acts.  A failure is remembered in _cmd_query_failed and
+        leaves the context untouched.
+        """
+        if not force and self._cmd_snapshot is not _UNSET:
+            return self._cmd_snapshot
+        result = self._query_kwin_windows()
+        self._cmd_snapshot = result
+        self._cmd_snapshot_is_post = post
+        if result is None:
+            self._cmd_query_failed = True
+        else:
+            changed = self._apply_snapshot(result)
+            if changed and not post:
+                self._cmd_context_changed = True
+        return result
 
     def _get_operating_context_geometry(self) -> Optional[dict]:
-        if not self.operating_context_uuid:
-            return None
-        wins = self._query_kwin_windows()
-        for w in wins:
-            real_uuid = self.window_id_map.get(w["uuid"])
-            if real_uuid == self.operating_context_uuid:
-                return w["geometry"]
+        """Geometry of the window/region context, as of the last refresh."""
+        with self.context_lock:
+            if not self._context_active() or not self.operating_context_geometry:
+                return None
+            return dict(self.operating_context_geometry)
+
+    def _context_response_fields(self) -> dict:
+        with self.context_lock:
+            simple_id = ""
+            if self.operating_context_type == "window" and self.operating_context_uuid:
+                simple_id = self.window_uuid_map.get(self.operating_context_uuid, "")
+            return {
+                "operating_context_uuid": simple_id,
+                "operating_context_type": self.operating_context_type,
+                "operating_context_geometry": (
+                    dict(self.operating_context_geometry) if self.operating_context_geometry else None
+                ),
+                "operating_context_generation": self.operating_context_generation,
+            }
+
+    def _pointer_guard(self, params: dict) -> Optional[dict]:
+        """Error response if a pointer command must not run, else None."""
+        fields = self._context_response_fields()
+        if self.operating_context_type == "lost":
+            return {
+                "status": "error",
+                "error_code": "context_lost",
+                "message": (
+                    "The operating context window is gone. Call set_operating_context "
+                    "or reset_context before sending pointer commands."
+                ),
+                **fields,
+            }
+        expected = params.get("expected_generation") if params else None
+        if expected is not None:
+            try:
+                mismatch = int(expected) != self.operating_context_generation
+            except (TypeError, ValueError):
+                mismatch = True
+            if mismatch:
+                return {
+                    "status": "error",
+                    "error_code": "stale_context",
+                    "message": (
+                        "The operating context changed since you last looked "
+                        f"(generation is now {self.operating_context_generation}). "
+                        "Get the desktop state again before acting."
+                    ),
+                    **fields,
+                }
+        elif self._cmd_context_changed and params and params.get("strict_context"):
+            return {
+                "status": "error",
+                "error_code": "stale_context",
+                "message": "The operating context geometry changed since the previous command.",
+                **fields,
+            }
         return None
 
     ACCESSIBILITY_TREE_ROLES = [
@@ -2138,26 +2359,59 @@ class PlasmallmDriverService(dbus.service.Object):
         "page tab",
     ]
 
-    def _get_pruned_accessibility_tree(self) -> List[dict]:
-        target_app_name = None
-        if self.operating_context_uuid:
-            wins = self._query_kwin_windows()
-            for w in wins:
-                real_uuid = self.window_id_map.get(w["uuid"])
-                if real_uuid == self.operating_context_uuid:
-                    target_app_name = w["title"]
-                    break
+    def _get_pruned_accessibility_tree(self, snapshot=None) -> Tuple[List[dict], str]:
+        """Accessibility elements for the current context, as (elements, reason).
 
+        snapshot is the (normal, all) window list the command already fetched,
+        or None when that query failed.  reason is "" when the tree is complete
+        and otherwise says why it is empty or partial.
+        """
         screen_w = self.portal.width
         screen_h = self.portal.height
         if not screen_w or not screen_h:
             print("[A11y] Warning: screen geometry unknown, skipping tree query")
-            return []
+            return [], "screen geometry unknown"
 
-        data = run_a11y_helper(
+        geom = self._get_operating_context_geometry()
+        if geom and (not geom.get("width") or not geom.get("height")):
+            geom = None
+        clip = geom or {"x": 0, "y": 0, "width": screen_w, "height": screen_h}
+
+        target = {}
+        with self.context_lock:
+            if self.operating_context_type == "window" and self.operating_context_target:
+                target = dict(self.operating_context_target)
+
+        candidate_pids = None
+        window_hints = []
+        if snapshot is not None:
+            candidates = set()
+            for w in snapshot[1]:
+                if w["pid"] <= 0:
+                    continue
+                g = w["geometry"]
+                window_hints.append({
+                    "pid": w["pid"],
+                    "title": w["title"],
+                    "x": g["x"], "y": g["y"], "width": g["width"], "height": g["height"],
+                })
+                if w["minimized"] or not w["on_current_desktop"]:
+                    continue
+                if (g["x"] < clip["x"] + clip["width"] and g["x"] + g["width"] > clip["x"]
+                        and g["y"] < clip["y"] + clip["height"] and g["y"] + g["height"] > clip["y"]):
+                    candidates.add(w["pid"])
+            candidate_pids = sorted(candidates)
+
+        data, reason = run_a11y_helper(
             "tree",
             {
-                "target_app_name": target_app_name,
+                "target_pid": target.get("pid"),
+                "target_resource_class": target.get("resource_class"),
+                "target_resource_name": target.get("resource_name"),
+                "target_app_name": target.get("title"),
+                "clip_rect": clip,
+                "candidate_pids": candidate_pids,
+                "windows": window_hints,
                 "roles": self.ACCESSIBILITY_TREE_ROLES,
                 "max_depth": 6,
                 "max_children": 50,
@@ -2165,18 +2419,10 @@ class PlasmallmDriverService(dbus.service.Object):
             A11Y_TREE_TIMEOUT,
         )
         if not data:
-            return []
+            return [], reason
 
         # The helper reports raw screen pixels; normalisation to the 0-1000
-        # space stays here because it depends on the operating context.  The
-        # context geometry is resolved once instead of once per element - it
-        # costs a KWin script round trip.
-        geom = None
-        if self.operating_context_uuid:
-            geom = self._get_operating_context_geometry()
-        if geom and (not geom.get("width") or not geom.get("height")):
-            geom = None
-
+        # space stays here because it depends on the operating context.
         res = []
         for el in data.get("elements", []):
             try:
@@ -2200,6 +2446,7 @@ class PlasmallmDriverService(dbus.service.Object):
                 res.append({
                     "role": el.get("role", ""),
                     "name": el.get("name", ""),
+                    "pid": el.get("pid"),
                     "bounds": {
                         "left_nx": left_nx,
                         "right_nx": right_nx,
@@ -2211,7 +2458,19 @@ class PlasmallmDriverService(dbus.service.Object):
                 })
             except (KeyError, TypeError, ZeroDivisionError):
                 continue
-        return res
+
+        notes = []
+        skipped = data.get("skipped_targets") or []
+        if skipped:
+            notes.append("skipped unsafe AT-SPI target: " + ", ".join(str(n) for n in skipped))
+        if data.get("warning"):
+            notes.append(str(data["warning"]))
+        if not res and data.get("dropped_outside_clip"):
+            notes.append(
+                f"{data['dropped_outside_clip']} accessibility elements were found "
+                "outside the target bounds"
+            )
+        return res, "; ".join(notes)
 
     def _execute_screenshot_grid(self, max_width: int, rows: int, cols: int, preloaded_img: Optional[Image.Image] = None, save_path: Optional[str] = None, opts=None) -> dict:
         """
@@ -2419,7 +2678,7 @@ class PlasmallmDriverService(dbus.service.Object):
                 except Exception:
                     crop_font = ImageFont.load_default()
 
-                geom = self._get_operating_context_geometry() if self.operating_context_uuid else None
+                geom = self._get_operating_context_geometry()
                 if geom:
                     wx, wy, ww, wh = float(geom["x"]), float(geom["y"]), max(1.0, float(geom["width"])), max(1.0, float(geom["height"]))
                     abs_nx_start = ((x - wx) / ww) * 1000.0
@@ -2560,7 +2819,7 @@ class PlasmallmDriverService(dbus.service.Object):
                 cx_rel = int((tx_log * scale_x_img - rx1) * scale_x) + margin
                 cy_rel = int((ty_log * scale_y_img - ry1) * scale_y) + margin
                 # Determine normalized coordinate labels
-                geom = self._get_operating_context_geometry() if self.operating_context_uuid else None
+                geom = self._get_operating_context_geometry()
                 if geom:
                     wx, wy, ww, wh = float(geom["x"]), float(geom["y"]), max(1.0, float(geom["width"])), max(1.0, float(geom["height"]))
                     nx_clicked = int(round(((tx_log - wx) / ww) * 1000.0))
@@ -2792,7 +3051,7 @@ class PlasmallmDriverService(dbus.service.Object):
             y_min = cy_center - ch_raw / 2
             x_max = cx_center + cw_raw / 2
             y_max = cy_center + ch_raw / 2
-            geom = self._get_operating_context_geometry() if self.operating_context_uuid else None
+            geom = self._get_operating_context_geometry()
             if geom:
                 wx, wy, ww, wh = float(geom["x"]), float(geom["y"]), float(geom["width"]), float(geom["height"])
                 x_min = max(wx, min(wx + ww, x_min))
@@ -2837,7 +3096,7 @@ class PlasmallmDriverService(dbus.service.Object):
             else:
                 box_size = int(0.33 * screen_w)
 
-            geom = self._get_operating_context_geometry() if self.operating_context_uuid else None
+            geom = self._get_operating_context_geometry()
             if geom:
                 wx, wy, ww, wh = int(geom["x"]), int(geom["y"]), int(geom["width"]), int(geom["height"])
                 cx = max(wx, min(wx + ww, int(x - box_size // 2)))
@@ -2917,7 +3176,7 @@ class PlasmallmDriverService(dbus.service.Object):
 
     def _logical_crop_rect(self, crop: dict) -> Tuple[int, int, int, int]:
         """Convert a context-normalized crop to a logical-pixel (x, y, w, h) rect."""
-        geom = self._get_operating_context_geometry() if self.operating_context_uuid else None
+        geom = self._get_operating_context_geometry()
         if geom:
             bx, by = float(geom["x"]), float(geom["y"])
             bw, bh = float(geom["width"]), float(geom["height"])
@@ -3071,7 +3330,127 @@ class PlasmallmDriverService(dbus.service.Object):
             result.append(self._pil_to_b64(img, opts.fmt, quality) or "")
         return result
 
+    def _set_operating_context(self, params: dict) -> dict:
+        """Pin the context to a window (uuid) or to a screen region.
+
+        Regions are for things KWin does not list as normal windows: applet
+        popups, menus, panels.  Never auto-reverts: only this method and
+        reset_context leave the "lost" state.
+        """
+        uuid_val = params.get("uuid")
+        region = params.get("region")
+        if not uuid_val and not region:
+            return {"status": "error", "message": "Provide either 'uuid' or 'region' {nx, ny, nw, nh}"}
+        if uuid_val and region:
+            return {"status": "error", "message": "Provide 'uuid' or 'region', not both"}
+
+        snapshot = self._snapshot()
+
+        if uuid_val:
+            if snapshot is None:
+                return {
+                    "status": "error",
+                    "message": "KWin window query failed; operating context left unchanged",
+                    "window_query_failed": True,
+                }
+            match = None
+            for w in snapshot[0]:
+                if w["uuid"] == uuid_val:
+                    match = w
+                    break
+            real_uuid = self.window_id_map.get(uuid_val)
+            if not match or not real_uuid:
+                return {"status": "error", "message": f"Window with UUID {uuid_val} not found"}
+            with self.context_lock:
+                self.operating_context_type = "window"
+                self.operating_context_uuid = real_uuid
+                self.operating_context_region = None
+                self.operating_context_geometry = dict(match["geometry"])
+                self.operating_context_fingerprint = None
+                self.operating_context_target = {
+                    "pid": match["pid"],
+                    "resource_class": match["resource_class"],
+                    "resource_name": match["resource_name"],
+                    "title": match["title"],
+                }
+                self.operating_context_generation += 1
+            return {
+                "status": "success",
+                "message": f"Operating context set to window UUID {uuid_val}",
+                **self._context_response_fields(),
+            }
+
+        if not isinstance(region, dict):
+            return {"status": "error", "message": "'region' must be an object {nx, ny, nw, nh}"}
+        try:
+            nx = float(region["nx"])
+            ny = float(region["ny"])
+            nw = float(region["nw"])
+            nh = float(region["nh"])
+        except (KeyError, TypeError, ValueError):
+            return {"status": "error", "message": "'region' needs numeric nx, ny, nw, nh (0-1000)"}
+        nx = max(0.0, min(1000.0, nx))
+        ny = max(0.0, min(1000.0, ny))
+        nw = max(0.0, min(1000.0 - nx, nw))
+        nh = max(0.0, min(1000.0 - ny, nh))
+        screen_w = float(self.portal.width)
+        screen_h = float(self.portal.height)
+        if nw <= 0 or nh <= 0:
+            return {"status": "error", "message": "'region' has no area after clamping to the screen"}
+        if screen_w <= 0 or screen_h <= 0:
+            return {"status": "error", "message": "Screen geometry unknown; cannot set a region context"}
+        geometry = {
+            "x": nx / 1000.0 * screen_w,
+            "y": ny / 1000.0 * screen_h,
+            "width": nw / 1000.0 * screen_w,
+            "height": nh / 1000.0 * screen_h,
+        }
+        with self.context_lock:
+            self.operating_context_type = "region"
+            self.operating_context_uuid = None
+            self.operating_context_target = None
+            self.operating_context_region = {"nx": nx, "ny": ny, "nw": nw, "nh": nh}
+            self.operating_context_geometry = geometry
+            self.operating_context_fingerprint = (
+                self._region_fingerprint(geometry, snapshot[1]) if snapshot is not None else None
+            )
+            self.operating_context_generation += 1
+        return {
+            "status": "success",
+            "message": "Operating context set to screen region",
+            **self._context_response_fields(),
+        }
+
     def execute_command_impl(self, method, params):
+        """Context-aware entry point: refresh the context, guard pointer
+        commands, then dispatch.  Runs on the worker thread (it may query KWin)."""
+        params = params if isinstance(params, dict) else {}
+        try:
+            if (
+                self._context_active()
+                and method not in ("set_operating_context", "reset_context", "apply_window_action", "read_selection")
+            ):
+                # One KWin query per command, before acting: refreshes the
+                # window/region geometry and detects a lost window.
+                self._snapshot()
+            if method in POINTER_METHODS:
+                refused = self._pointer_guard(params)
+                if refused:
+                    return refused
+        except Exception as e:
+            return {"status": "error", "message": str(e)}
+
+        res = self._execute_command_dispatch(method, params)
+        if (
+            method in POINTER_METHODS
+            and isinstance(res, dict)
+            and res.get("status") == "success"
+            and self._cmd_context_changed
+        ):
+            res["context_geometry_changed"] = True
+        return res
+
+    def _execute_command_dispatch(self, method, params):
         try:
             if method == "click":
                 if "nx" in params and "ny" in params:
@@ -3340,14 +3719,9 @@ class PlasmallmDriverService(dbus.service.Object):
                 opts = parse_capture_options(params, default_settle_ms=0)
                 if opts.settle_ms > 0:
                     time.sleep(opts.settle_ms / 1000.0)
-                geom = None
-                if self.operating_context_uuid:
-                    geom = self._get_operating_context_geometry()
-                    if not geom:
-                        self.operating_context_uuid = None
-                        print("[Daemon] Active operating context lost. Reverted to global mode.")
-
-                windows_list = self._query_kwin_windows()
+                snapshot = self._snapshot()
+                windows_list = snapshot[0] if snapshot is not None else []
+                geom = self._get_operating_context_geometry()
                 img = self._get_screenshot_image(window="full")
 
                 try:
@@ -3367,7 +3741,7 @@ class PlasmallmDriverService(dbus.service.Object):
                     for win in (windows_list if opts.draw_badges and not opts.crop else []):
                         if win.get("minimized") or not win.get("on_current_desktop"):
                             continue
-                        if self.operating_context_uuid and win["uuid"] != self.window_uuid_map.get(self.operating_context_uuid, ""):
+                        if self.operating_context_type == "window" and win["uuid"] != self.window_uuid_map.get(self.operating_context_uuid, ""):
                             continue
 
                         geom_win = win.get("geometry")
@@ -3390,7 +3764,7 @@ class PlasmallmDriverService(dbus.service.Object):
                 except Exception as e:
                     print(f"[Daemon] Failed to draw window badges: {e}")
 
-                if self.operating_context_uuid and geom:
+                if geom:
                     screen_w = self.portal.width
                     screen_h = self.portal.height
                     img_w, img_h = img.size
@@ -3428,41 +3802,27 @@ class PlasmallmDriverService(dbus.service.Object):
 
                 include_tree = bool(params.get("include_tree", True))
                 accessibility_tree = []
+                tree_error = ""
                 if include_tree:
-                    accessibility_tree = self._get_pruned_accessibility_tree()
+                    accessibility_tree, tree_error = self._get_pruned_accessibility_tree(snapshot)
 
-                simple_context_uuid = ""
-                if self.operating_context_uuid:
-                    simple_context_uuid = self.window_uuid_map.get(self.operating_context_uuid, "")
-                return {
+                result = {
                     "status": "success",
                     "image": img_response,
                     "windows": windows_list,
                     "accessibility_tree": accessibility_tree,
-                    "operating_context_uuid": simple_context_uuid,
+                    **self._context_response_fields(),
                     **self._capture_meta(opts),
                 }
+                if tree_error:
+                    result["accessibility_tree_error"] = tree_error
+                return result
 
             elif method == "set_operating_context":
-                uuid_val = params.get("uuid")
-                if not uuid_val:
-                    return {"status": "error", "message": "Missing 'uuid' parameter"}
-                geom = None
-                wins = self._query_kwin_windows()
-                for w in wins:
-                    if w["uuid"] == uuid_val:
-                        geom = w["geometry"]
-                        break
-                if not geom:
-                    return {"status": "error", "message": f"Window with UUID {uuid_val} not found"}
-                real_uuid = self.window_id_map.get(uuid_val)
-                if not real_uuid:
-                    return {"status": "error", "message": f"Window mapping not found for {uuid_val}"}
-                self.operating_context_uuid = real_uuid
-                return {"status": "success", "message": f"Operating context set to window UUID {uuid_val}"}
+                return self._set_operating_context(params)
 
             elif method == "reset_context":
-                self.operating_context_uuid = None
+                self._reset_context_state()
                 return self.execute_command_impl("get_desktop_state", params)
 
             elif method == "scroll":
@@ -3515,7 +3875,7 @@ class PlasmallmDriverService(dbus.service.Object):
                     except Exception as e:
                         return {"status": "error", "message": f"Invalid move_resize coordinates: {e}"}
 
-                js_code = f"""
+                js_body = f"""
                 var windows = workspace.windowList();
                 var targetUuid = "{target_uuid}";
                 var success = false;
@@ -3555,65 +3915,24 @@ class PlasmallmDriverService(dbus.service.Object):
                         break;
                     }}
                 }}
-                callDBus("com.joshuaroman.plasmallm.DesktopDriver", "/com/joshuaroman/plasmallm/DesktopDriver", "com.joshuaroman.plasmallm.DesktopDriver", "ReceiveWindowsInfo", JSON.stringify({{ found: success, applied: appliedAction, error: errMsg }}));
+                __plasmallm_reply({{ found: success, applied: appliedAction, error: errMsg }});
                 """
                 
-                self._temp_windows_data = None
-                script_path = None
-                script_id = None
-                try:
-                    with tempfile.NamedTemporaryFile(suffix=".js", mode="w", delete=False) as f:
-                        f.write(js_code)
-                        script_path = f.name
-                        
-                    scripting_obj = self.session_bus.get_object('org.kde.KWin', '/Scripting')
-                    scripting_iface = dbus.Interface(scripting_obj, 'org.kde.kwin.Scripting')
-                    
-                    script_id = scripting_iface.loadScript(script_path, "kwin_window_action_temp", signature='ss')
-                    
-                    script_obj_path = f"/Scripting/Script{script_id}"
-                    script_obj = self.session_bus.get_object('org.kde.KWin', script_obj_path)
-                    script_iface = dbus.Interface(script_obj, 'org.kde.kwin.Script')
-                    
-                    script_iface.run()
-                    
-                    for _ in range(30):
-                        if self._temp_windows_data is not None:
-                            break
-                        time.sleep(0.05)
-                except Exception as e:
-                    return {"status": "error", "message": f"KWin scripting failed: {e}"}
-                finally:
-                    if script_id is not None:
-                        try:
-                            scripting_iface.unloadScript("kwin_window_action_temp")
-                        except Exception:
-                            pass
-                    if script_path and os.path.exists(script_path):
-                        try:
-                            os.remove(script_path)
-                        except OSError:
-                            pass
-
-                if self._temp_windows_data is None:
-                    return {"status": "error", "message": "Failed to apply window action (timeout)"}
-                
-                res_payload = self._temp_windows_data.strip()
-                self._temp_windows_data = None
-
-                try:
-                    res_status = json.loads(res_payload)
-                except (TypeError, json.JSONDecodeError) as parse_e:
-                    return {"status": "error", "message": f"Invalid KWin action response: {parse_e}"}
+                res_status = self._run_kwin_script("kwin_window_action", js_body)
+                if not isinstance(res_status, dict):
+                    return {"status": "error", "message": "Failed to apply window action (no reply from KWin)"}
 
                 if not res_status.get("found", False):
                     return {"status": "error", "message": f"Window not found: {target_uuid}"}
                 if res_status.get("error"):
                     return {"status": "error", "message": res_status["error"]}
 
+                # The window list after the action doubles as windows_summary
+                # and refreshes the operating context (the window may be gone).
+                snapshot = self._snapshot(force=True, post=True)
                 geometry = None
-                if action == "move_resize" and res_status.get("applied") == "move_resize":
-                    for window in self._query_kwin_windows():
+                if snapshot is not None and action == "move_resize" and res_status.get("applied") == "move_resize":
+                    for window in snapshot[0]:
                         if window["uuid"] == target_window_id:
                             geometry = window["geometry"]
                             break
@@ -3673,15 +3992,29 @@ class PlasmallmDriverService(dbus.service.Object):
                 params = req.get("params", {})
 
                 with self.command_lock:
+                    self._cmd_snapshot = _UNSET
+                    self._cmd_snapshot_is_post = False
+                    self._cmd_query_failed = False
+                    self._cmd_context_changed = False
                     res = self.execute_command_impl(method, params)
 
-                if isinstance(res, dict) and res.get("status") == "success":
-                    res["focused_item"] = get_focused_accessibility_element()
-                    simple_context_uuid = ""
-                    if self.operating_context_uuid:
-                        simple_context_uuid = self.window_uuid_map.get(self.operating_context_uuid, "")
-                    res["operating_context_uuid"] = simple_context_uuid
-                    res["windows_summary"] = self._query_kwin_windows()
+                    if isinstance(res, dict) and res.get("status") == "success":
+                        res["focused_item"] = get_focused_accessibility_element()
+                        # The pre-action window list is still right for commands
+                        # that inject no input; after any other command a window
+                        # may have opened, closed or taken focus, so ask again.
+                        # A failed query leaves the context as it was.
+                        reuse = (
+                            self._cmd_snapshot is not _UNSET
+                            and (method in NO_INPUT_METHODS or self._cmd_snapshot_is_post)
+                        )
+                        snapshot = self._cmd_snapshot if reuse else self._snapshot(force=True, post=True)
+                        res.update(self._context_response_fields())
+                        res["windows_summary"] = snapshot[0] if snapshot is not None else []
+                        if self._cmd_query_failed:
+                            res["window_query_failed"] = True
+                    elif isinstance(res, dict) and res.get("status") == "error" and "operating_context_type" not in res:
+                        res.update(self._context_response_fields())
 
                 GLib.idle_add(callback, json.dumps(res))
             except json.JSONDecodeError:
@@ -3821,7 +4154,7 @@ def main():
     portal_controller = PortalRemoteDesktop(session_bus)
     service = PlasmallmDriverService(portal_controller)
 
-    a11y_probe = run_a11y_helper("probe", {}, A11Y_FOCUS_TIMEOUT)
+    a11y_probe, _probe_reason = run_a11y_helper("probe", {}, A11Y_FOCUS_TIMEOUT)
     if a11y_probe and a11y_probe.get("available"):
         print("[Daemon] AT-SPI: available")
     else:

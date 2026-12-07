@@ -5,7 +5,9 @@ import base64
 import importlib.util
 import io
 import os
+import json
 import tempfile
+import threading
 import types
 import unittest
 
@@ -26,6 +28,13 @@ _spec = importlib.util.spec_from_file_location(
 driver = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(driver)
 Service = driver.PlasmallmDriverService
+
+_helper_spec = importlib.util.spec_from_file_location(
+    "plasmallm_a11y_helper",
+    os.path.join(os.path.dirname(__file__), "..", "plasmallm-a11y-helper.py"),
+)
+a11y = importlib.util.module_from_spec(_helper_spec)
+_helper_spec.loader.exec_module(a11y)
 
 
 class FakeClock:
@@ -226,6 +235,9 @@ class FakeSelf:
         self.portal = types.SimpleNamespace(scale_factor=scale_factor, width=width, height=height)
         self.operating_context_uuid = None
 
+    def _get_operating_context_geometry(self):
+        return None
+
     _total_scale = Service._total_scale
     _resize_for_opts = Service._resize_for_opts
     _logical_crop_rect = Service._logical_crop_rect
@@ -272,6 +284,239 @@ class ImageHelperTests(unittest.TestCase):
             self.assertIsNone(fake._save_pil_to_file(img, "/etc/nope.jpg"))
             default = fake._encode_confirmation_pair(img, None, [os.path.join(tmp, "b.jpg")])
             self.assertEqual(default, [os.path.join(tmp, "b.jpg")])
+
+class FakeStateSet:
+    def __init__(self, showing=True):
+        self.showing = showing
+
+    def contains(self, state):
+        return state == "SHOWING" and self.showing
+
+
+class FakeAccessible:
+    def __init__(self, name="", role="frame", pid=0, rect=(0, 0, 10, 10), children=(),
+                 showing=True, pid_raises=False, walkable=True):
+        self.name, self.role, self.pid, self.rect = name, role, pid, rect
+        self.children = list(children)
+        self.showing, self.pid_raises, self.walkable = showing, pid_raises, walkable
+        self.visited = 0
+
+    def get_name(self):
+        return self.name
+
+    def get_process_id(self):
+        if self.pid_raises:
+            raise RuntimeError("no pid")
+        return self.pid
+
+    def get_role_name(self):
+        return self.role
+
+    def get_state_set(self):
+        self.visited += 1
+        return FakeStateSet(self.showing)
+
+    def get_extents(self, coord):
+        x, y, w, h = self.rect
+        return types.SimpleNamespace(x=x, y=y, width=w, height=h)
+
+    def get_child_count(self):
+        if not self.walkable:
+            raise AssertionError("walked into a skipped application")
+        return len(self.children)
+
+    def get_child_at_index(self, i):
+        return self.children[i]
+
+
+def fake_atspi(*apps):
+    desktop = FakeAccessible("main", role="desktop", children=apps)
+    return types.SimpleNamespace(
+        StateType=types.SimpleNamespace(SHOWING="SHOWING", FOCUSED="FOCUSED"),
+        CoordType=types.SimpleNamespace(SCREEN="SCREEN"),
+        get_desktop_count=lambda: 1,
+        get_desktop=lambda i: desktop,
+    )
+
+
+def button(name, rect):
+    return FakeAccessible(name, role="push button", rect=rect)
+
+
+def app_with(name, pid, *buttons, **kw):
+    frame = FakeAccessible((name or "") + " window", children=buttons)
+    return FakeAccessible(name, role="application", pid=pid, children=[frame], **kw)
+
+
+class A11yHelperTreeTests(unittest.TestCase):
+    def names(self, result):
+        return sorted(e["name"] for e in result["elements"])
+
+    def test_pid_beats_resource_class_and_title(self):
+        a = app_with("Other", 11, button("a", (0, 0, 5, 5)))
+        b = app_with("Kate", 22, button("b", (0, 0, 5, 5)))
+        res = a11y._query_tree(fake_atspi(a, b), {
+            "target_pid": 11, "target_resource_class": "kate", "target_app_name": "Kate"})
+        self.assertEqual(res["matched_by"], "pid")
+        self.assertEqual(self.names(res), ["a"])
+        self.assertEqual(res["elements"][0]["pid"], 11)
+
+    def test_resource_class_then_title_when_pid_unknown(self):
+        kate = app_with("Kate", 22, button("k", (0, 0, 5, 5)))
+        other = app_with("Dolphin", 33, button("d", (0, 0, 5, 5)))
+        res = a11y._query_tree(fake_atspi(kate, other), {
+            "target_pid": -1, "target_resource_class": "org.kde.dolphin.desktop",
+            "target_resource_name": "dolphin"})
+        self.assertEqual((res["matched_by"], self.names(res)), ("resource", ["d"]))
+        res = a11y._query_tree(fake_atspi(kate, other), {"target_app_name": "Kate - notes.txt"})
+        self.assertEqual((res["matched_by"], self.names(res)), ("title", ["k"]))
+
+    def test_empty_and_none_app_names_never_match_and_never_crash(self):
+        none_named = app_with(None, 0, button("n", (0, 0, 5, 5)), pid_raises=True)
+        empty = app_with("", 44, button("e", (0, 0, 5, 5)))
+        res = a11y._query_tree(fake_atspi(none_named, empty), {
+            "target_pid": 99, "target_resource_class": "kate", "target_app_name": "Kate"})
+        # nothing matched by identity, so only the bounded fallback applies
+        self.assertEqual(res["matched_by"], "fallback")
+        res = a11y._query_tree(fake_atspi(none_named, empty), {
+            "target_pid": 99, "target_app_name": "Kate", "candidate_pids": [123]})
+        self.assertEqual(res["elements"], [])
+        self.assertIn("warning", res)
+
+    def test_skipped_app_is_reported_and_never_walked(self):
+        shell = app_with("plasmashell", 7, button("panel", (0, 0, 5, 5)), walkable=False)
+        other = app_with("Kate", 22, button("k", (0, 0, 5, 5)))
+        res = a11y._query_tree(fake_atspi(shell, other), {"target_pid": 7, "target_app_name": "Kate"})
+        self.assertEqual(res["elements"], [])
+        self.assertEqual(res["skipped_targets"], ["plasmashell"])
+        # an unfocused global walk skips it too, without walking
+        res = a11y._query_tree(fake_atspi(shell, other), {})
+        self.assertEqual(self.names(res), ["k"])
+
+    def test_candidate_pids_and_clip_rect_bound_the_fallback(self):
+        inside = app_with("A", 1, button("in", (10, 10, 20, 20)), button("out", (900, 900, 20, 20)),
+                          button("flat", (10, 10, 0, 0)))
+        elsewhere = app_with("B", 2, button("b", (10, 10, 20, 20)))
+        res = a11y._query_tree(fake_atspi(inside, elsewhere), {
+            "candidate_pids": [1], "clip_rect": {"x": 0, "y": 0, "width": 100, "height": 100}})
+        self.assertEqual((res["matched_by"], self.names(res)), ("fallback", ["in"]))
+        self.assertEqual(res["dropped_outside_clip"], 1)
+        self.assertEqual(elsewhere.children[0].visited, 0)
+
+    def test_budgets_cap_nodes_and_elements(self):
+        many = [button("b%d" % i, (0, 0, 5, 5)) for i in range(20)]
+        res = a11y._query_tree(fake_atspi(app_with("A", 1, *many)), {"max_elements": 5})
+        self.assertEqual(len(res["elements"]), 5)
+        self.assertTrue(res["truncated"])
+        res = a11y._query_tree(fake_atspi(app_with("A", 1, *many)), {"max_nodes": 4})
+        self.assertLessEqual(len(res["elements"]), 3)
+        self.assertTrue(res["truncated"])
+
+    def test_window_relative_frames_are_offset_by_kwin_origin(self):
+        rel = app_with("GTK", 5, button("r", (10, 20, 30, 30)))
+        glob = app_with("Qt", 6, button("g", (110, 220, 30, 30)))
+        glob.children[0].rect = (100, 200, 500, 500)
+        rel.children[0].rect = (0, 0, 500, 500)
+        res = a11y._query_tree(fake_atspi(rel, glob), {"windows": [
+            {"pid": 5, "title": "GTK window", "x": 100, "y": 200, "width": 500, "height": 500},
+            {"pid": 6, "title": "Qt window", "x": 100, "y": 200, "width": 500, "height": 500}]})
+        by_name = {e["name"]: (e["x"], e["y"]) for e in res["elements"]}
+        self.assertEqual(by_name, {"r": (110, 220), "g": (110, 220)})
+
+    def test_shifted_qt_frame_is_snapped_to_kwin_but_ambiguous_one_is_not(self):
+        qt = app_with("Qt", 6, button("g", (0, 1080, 40, 20)))
+        qt.children[0].rect = (0, 1080, 1920, 1000)
+        win = {"pid": 6, "title": "Qt window", "x": 0, "y": 1112, "width": 1920, "height": 1048}
+        res = a11y._query_tree(fake_atspi(qt), {"windows": [win]})
+        self.assertEqual(res["elements"][0]["y"], 1112)
+        twin = dict(win, title="Other", y=500)
+        res = a11y._query_tree(fake_atspi(qt), {"windows": [dict(win, title="x"), twin]})
+        self.assertEqual(res["elements"][0]["y"], 1080)
+
+
+class ContextTests(unittest.TestCase):
+    def make(self, ctx="window"):
+        fake = types.SimpleNamespace()
+        fake.context_lock = threading.RLock()
+        fake.operating_context_type = ctx
+        fake.operating_context_uuid = "real-1"
+        fake.operating_context_geometry = {"x": 0, "y": 0, "width": 100, "height": 100}
+        fake.operating_context_generation = 3
+        fake.operating_context_fingerprint = None
+        fake.operating_context_target = None
+        fake.operating_context_region = None
+        fake.window_uuid_map = {"real-1": "w1"}
+        fake._cmd_context_changed = False
+        for name in ("_apply_snapshot", "_region_fingerprint", "_geometry_key", "_pointer_guard",
+                     "_context_response_fields", "_context_active", "_reset_context_state"):
+            setattr(fake, name, types.MethodType(Service.__dict__[name].__func__
+                                                 if isinstance(Service.__dict__[name], staticmethod)
+                                                 else Service.__dict__[name], fake))
+        fake._geometry_key = Service._geometry_key
+        return fake
+
+    @staticmethod
+    def win(uuid, x=0, y=0, w=100, h=100, kind="normal", active=False):
+        return {"uuid": uuid, "windowType": kind, "active": active, "minimized": False,
+                "on_current_desktop": True, "pid": 1, "resource_class": "c", "resource_name": "n",
+                "title": "t", "geometry": {"x": x, "y": y, "width": w, "height": h}}
+
+    def test_window_lost_only_after_successful_query_and_is_sticky(self):
+        fake = self.make()
+        self.assertTrue(fake._apply_snapshot(([], [self.win("other")])))
+        self.assertEqual(fake.operating_context_type, "lost")
+        self.assertEqual(fake.operating_context_generation, 4)
+        # the window reappearing does not revive the context
+        fake._apply_snapshot(([], [self.win("real-1")]))
+        self.assertEqual(fake.operating_context_type, "lost")
+        refused = fake._pointer_guard({})
+        self.assertEqual(refused["error_code"], "context_lost")
+
+    def test_window_move_bumps_generation(self):
+        fake = self.make()
+        self.assertFalse(fake._apply_snapshot(([], [self.win("real-1")])))
+        self.assertTrue(fake._apply_snapshot(([], [self.win("real-1", x=50)])))
+        self.assertEqual(fake.operating_context_geometry["x"], 50)
+        self.assertEqual(fake.operating_context_generation, 4)
+
+    def test_region_fingerprint_sees_popups_in_all_windows(self):
+        fake = self.make("region")
+        fake.operating_context_geometry = {"x": 0, "y": 0, "width": 100, "height": 100}
+        base = [self.win("desk", kind="other", w=1000, h=1000)]
+        fake._apply_snapshot(([], base))
+        gen = fake.operating_context_generation
+        fake._apply_snapshot(([], base))
+        self.assertEqual(fake.operating_context_generation, gen)
+        fake._apply_snapshot(([], base + [self.win("popup", kind="popup", w=40, h=40)]))
+        self.assertEqual(fake.operating_context_generation, gen + 1)
+
+    def test_expected_generation_mismatch_is_stale(self):
+        fake = self.make()
+        self.assertIsNone(fake._pointer_guard({"expected_generation": 3}))
+        self.assertEqual(fake._pointer_guard({"expected_generation": 2})["error_code"], "stale_context")
+        fake._cmd_context_changed = True
+        self.assertEqual(fake._pointer_guard({"strict_context": True})["error_code"], "stale_context")
+        self.assertIsNone(fake._pointer_guard({}))
+
+    def test_reply_with_wrong_request_id_is_ignored(self):
+        fake = types.SimpleNamespace(_kwin_pending=driver._KWinRequest())
+        pending = fake._kwin_pending
+        Service.ReceiveWindowsInfo(fake, json.dumps({"req_id": "stale", "payload": [1]}))
+        self.assertFalse(pending.event.is_set())
+        Service.ReceiveWindowsInfo(fake, "not json")
+        Service.ReceiveWindowsInfo(fake, json.dumps({"req_id": pending.req_id, "payload": [1]}))
+        self.assertTrue(pending.event.is_set())
+        self.assertEqual(pending.payload, [1])
+
+    def test_a11y_backoff_is_per_mode(self):
+        driver._a11y_retry_after["focus"] = 0.0
+        driver._a11y_retry_after["tree"] = 0.0
+        driver._a11y_backoff("focus hung", ("focus",))
+        data, reason = driver.run_a11y_helper("focus", {}, 1.0)
+        self.assertIsNone(data)
+        self.assertIn("suspended", reason)
+        self.assertEqual(driver._a11y_retry_after["tree"], 0.0)
+        driver._a11y_retry_after["focus"] = 0.0
 
 
 if __name__ == "__main__":

@@ -37,6 +37,13 @@ Responses always carry a "status" field:
 "tree" reports raw screen-pixel extents.  Normalisation to the driver's
 0-1000 coordinate space stays in the daemon, which owns the screen geometry
 and the operating context.
+
+Wayland clients do not know their screen position, so toolkits report
+top-level frame extents that are window-relative (observed: GTK3 and Electron
+frames at (0, 0)) or shifted (observed: a Qt frame 32 px off).  The daemon
+passes the KWin window rectangles in "windows"; _frame_offset shifts a frame's
+elements onto the KWin rectangle so every reported rectangle is in screen
+pixels.
 """
 
 import json
@@ -58,6 +65,11 @@ DEFAULT_ROLES = [
 
 DEFAULT_MAX_DEPTH = 6
 DEFAULT_MAX_CHILDREN = 50
+DEFAULT_MAX_NODES = 2000
+DEFAULT_MAX_ELEMENTS = 500
+FOCUS_MAX_DEPTH = 12
+FOCUS_MAX_CHILDREN = 50
+FOCUS_MAX_NODES = 2000
 
 # Applications whose accessible subtree must never be walked.
 #
@@ -127,10 +139,49 @@ def _emit(payload):
     os._exit(0)
 
 
+def _int(value, default):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _app_identity(app):
+    """(name, pid) of an application accessible; "" and 0 when unknown.
+
+    AT-SPI may hand back None for a name, and get_process_id() can raise or
+    return a non-positive value; neither may take the whole query down.
+    """
+    try:
+        name = (app.get_name() or "").strip()
+    except Exception:
+        name = ""
+    try:
+        pid = int(app.get_process_id())
+    except Exception:
+        pid = 0
+    return name, (pid if pid > 0 else 0)
+
+
+def _iter_apps(Atspi):
+    desktop_count = Atspi.get_desktop_count()
+    for d_idx in range(desktop_count):
+        desktop = Atspi.get_desktop(d_idx)
+        if not desktop:
+            continue
+        for a_idx in range(desktop.get_child_count()):
+            app = desktop.get_child_at_index(a_idx)
+            if app:
+                yield app
+
+
 def _query_focus(Atspi):
-    def find_focused(accessible):
-        if not accessible:
+    budget = {"nodes": 0}
+
+    def find_focused(accessible, depth):
+        if not accessible or depth > FOCUS_MAX_DEPTH or budget["nodes"] >= FOCUS_MAX_NODES:
             return None
+        budget["nodes"] += 1
         try:
             state_set = accessible.get_state_set()
             if state_set and state_set.contains(Atspi.StateType.FOCUSED):
@@ -139,10 +190,10 @@ def _query_focus(Atspi):
             return None
 
         try:
-            count = accessible.get_child_count()
+            count = min(accessible.get_child_count(), FOCUS_MAX_CHILDREN)
             for i in range(count):
                 child = accessible.get_child_at_index(i)
-                res = find_focused(child)
+                res = find_focused(child, depth + 1)
                 if res:
                     return res
         except Exception:
@@ -151,59 +202,209 @@ def _query_focus(Atspi):
 
     skipped = _skipped_apps()
 
-    desktop_count = Atspi.get_desktop_count()
-    for d_idx in range(desktop_count):
-        desktop = Atspi.get_desktop(d_idx)
-        if not desktop:
+    for app in _iter_apps(Atspi):
+        if _is_skipped(app, skipped):
             continue
-        app_count = desktop.get_child_count()
-        for a_idx in range(app_count):
-            app = desktop.get_child_at_index(a_idx)
-            if not app:
-                continue
-            if _is_skipped(app, skipped):
-                continue
-            focused = find_focused(app)
-            if focused:
-                try:
-                    app_name = app.get_name()
-                except Exception:
-                    app_name = "Unknown"
-                try:
-                    name = focused.get_name()
-                except Exception:
-                    name = "Unknown"
-                try:
-                    role = focused.get_role_name()
-                except Exception:
-                    role = "Unknown"
-                return {
-                    "app_name": app_name,
-                    "name": name,
-                    "role": role,
-                }
+        focused = find_focused(app, 0)
+        if focused:
+            try:
+                app_name = app.get_name()
+            except Exception:
+                app_name = "Unknown"
+            try:
+                name = focused.get_name()
+            except Exception:
+                name = "Unknown"
+            try:
+                role = focused.get_role_name()
+            except Exception:
+                role = "Unknown"
+            return {
+                "app_name": app_name,
+                "name": name,
+                "role": role,
+            }
+        if budget["nodes"] >= FOCUS_MAX_NODES:
+            break
     return None
 
 
+def _norm_names(value):
+    """Case-folded forms of a program name: as given, basename, and the stem
+    without a trailing .desktop."""
+    value = (value or "").strip().lower()
+    if not value:
+        return set()
+    forms = {value}
+    base = os.path.basename(value)
+    forms.add(base)
+    if base.endswith(".desktop"):
+        forms.add(base[: -len(".desktop")])
+    return {f for f in forms if f}
+
+
+def _rect(value):
+    try:
+        return (float(value["x"]), float(value["y"]), float(value["width"]), float(value["height"]))
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _intersects(a, b):
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    return ax < bx + bw and ax + aw > bx and ay < by + bh and ay + ah > by
+
+
+def _select_apps(apps, request, skipped):
+    """Pick which applications to walk, in order of confidence.
+
+    apps: list of (accessible, name, pid).
+    Returns (selected, matched_by, skipped_targets); selected is a list of
+    (accessible, name, pid).  Stages, first hit wins:
+      1. process id equals target_pid
+      2. resourceClass / resourceName equals the application name
+      3. target title and application name contain one another
+      4. bounded fallback: applications whose pid is in candidate_pids
+    A stage whose only match is a skipped application stops the search and
+    reports it in skipped_targets: plasmashell must never be walked, and
+    falling through to some other application would answer the wrong question.
+    """
+    target_pid = _int(request.get("target_pid"), 0)
+    classes = _norm_names(request.get("target_resource_class")) | _norm_names(request.get("target_resource_name"))
+    title = (request.get("target_app_name") or "").strip().lower()
+    candidate_pids = request.get("candidate_pids")
+    has_target = bool(target_pid > 0 or classes or title)
+
+    def is_skipped(name):
+        return name.lower() in skipped
+
+    def stage(predicate, label):
+        hits = [a for a in apps if predicate(a)]
+        if not hits:
+            return None
+        safe = [a for a in hits if not is_skipped(a[1])]
+        blocked = sorted({a[1] for a in hits if is_skipped(a[1])})
+        if safe:
+            return safe, label, blocked
+        return [], label, blocked
+
+    if target_pid > 0:
+        found = stage(lambda a: a[2] == target_pid, "pid")
+        if found:
+            return found
+    if classes:
+        found = stage(lambda a: bool(a[1]) and bool(_norm_names(a[1]) & classes), "resource")
+        if found:
+            return found
+    if title:
+        found = stage(
+            lambda a: bool(a[1]) and (title in a[1].lower() or a[1].lower() in title),
+            "title",
+        )
+        if found:
+            return found
+
+    blocked = []
+    selected = []
+    for app in apps:
+        if candidate_pids is not None and app[2] not in candidate_pids:
+            continue
+        if is_skipped(app[1]):
+            blocked.append(app[1])
+            continue
+        selected.append(app)
+    label = "fallback" if has_target or candidate_pids is not None else "all"
+    return selected, label, sorted(set(blocked))
+
+
+def _frame_offset(frame, app_pid, windows, Atspi):
+    """(dx, dy) to add to this frame's extents so they are screen pixels.
+
+    A Wayland client does not know where its window sits on screen, so
+    toolkits guess.  Observed on KDE Plasma 6 (see the Phase 3 report):
+      * GTK3 and Electron frames often report their origin as (0, 0), i.e.
+        window-relative;
+      * Qt frames can report a global origin that is off by a fixed amount
+        (a panel strut), with the right width;
+      * some Electron windows are exactly right.
+    KWin's window rectangle is the reference.  Shift the frame onto it when
+      - the frame sits at (0, 0) and the KWin window does not, or
+      - the frame has the same width as an unambiguously matched KWin window
+        but a different origin.
+    Otherwise leave it alone.
+    """
+    if not windows:
+        return (0.0, 0.0)
+    try:
+        box = frame.get_extents(Atspi.CoordType.SCREEN)
+        fx, fy, fw = float(box.x), float(box.y), float(box.width)
+    except Exception:
+        return (0.0, 0.0)
+    try:
+        frame_name = (frame.get_name() or "").strip().lower()
+    except Exception:
+        frame_name = ""
+    mine = [w for w in windows if _int(w.get("pid"), 0) == app_pid and _rect(w) is not None]
+    if not mine:
+        return (0.0, 0.0)
+    chosen = None
+    for w in mine:
+        wt = str(w.get("title") or "").strip().lower()
+        if frame_name and wt and (wt == frame_name or wt.startswith(frame_name) or frame_name.startswith(wt)):
+            chosen = w
+            break
+    unambiguous = chosen is not None or len(mine) == 1
+    if chosen is None:
+        chosen = mine[0]
+    wx, wy, ww, _wh = _rect(chosen)
+
+    at_origin = abs(fx) <= 1.0 and abs(fy) <= 1.0
+    moved = abs(wx - fx) > 1.0 or abs(wy - fy) > 1.0
+    if at_origin and moved:
+        return (wx, wy)
+    if unambiguous and moved and abs(ww - fw) <= 2.0:
+        return (wx - fx, wy - fy)
+    return (0.0, 0.0)
+
+
 def _query_tree(Atspi, request):
-    target_app_name = request.get("target_app_name") or None
+    """Walk the selected applications and return the response payload."""
     roles = request.get("roles") or DEFAULT_ROLES
-    try:
-        max_depth = int(request.get("max_depth", DEFAULT_MAX_DEPTH))
-    except (TypeError, ValueError):
-        max_depth = DEFAULT_MAX_DEPTH
-    try:
-        max_children = int(request.get("max_children", DEFAULT_MAX_CHILDREN))
-    except (TypeError, ValueError):
-        max_children = DEFAULT_MAX_CHILDREN
+    max_depth = _int(request.get("max_depth"), DEFAULT_MAX_DEPTH)
+    max_children = _int(request.get("max_children"), DEFAULT_MAX_CHILDREN)
+    max_nodes = _int(request.get("max_nodes"), DEFAULT_MAX_NODES)
+    max_elements = _int(request.get("max_elements"), DEFAULT_MAX_ELEMENTS)
+    clip = _rect(request.get("clip_rect") or {})
+    windows = request.get("windows") or []
+    candidate = request.get("candidate_pids")
+    if candidate is not None:
+        request = dict(request)
+        request["candidate_pids"] = {_int(p, 0) for p in candidate}
 
     role_set = set(roles)
-    elements = []
     skipped = _skipped_apps()
 
-    def recurse_elements(accessible, depth=0):
-        if not accessible or depth > max_depth:
+    apps = []
+    for app in _iter_apps(Atspi):
+        name, pid = _app_identity(app)
+        apps.append((app, name, pid))
+
+    selected, matched_by, skipped_targets = _select_apps(apps, request, skipped)
+
+    elements = []
+    state = {"nodes": 0, "dropped": 0, "truncated": False}
+
+    def budget_left():
+        if state["nodes"] >= max_nodes or len(elements) >= max_elements:
+            state["truncated"] = True
+            return False
+        return True
+
+    def recurse_elements(accessible, depth, offset, app_pid):
+        if not accessible or depth > max_depth or not budget_left():
             return
+        state["nodes"] += 1
         try:
             state_set = accessible.get_state_set()
             if state_set and state_set.contains(Atspi.StateType.SHOWING):
@@ -213,14 +414,23 @@ def _query_tree(Atspi, request):
                 if role in role_set:
                     try:
                         bbox = accessible.get_extents(Atspi.CoordType.SCREEN)
-                        elements.append({
-                            "role": role,
-                            "name": name if name else "",
-                            "x": bbox.x,
-                            "y": bbox.y,
-                            "width": bbox.width,
-                            "height": bbox.height,
-                        })
+                        x = bbox.x + offset[0]
+                        y = bbox.y + offset[1]
+                        w, h = bbox.width, bbox.height
+                        if w <= 0 or h <= 0:
+                            pass
+                        elif clip is not None and not _intersects((x, y, w, h), clip):
+                            state["dropped"] += 1
+                        else:
+                            elements.append({
+                                "role": role,
+                                "name": name if name else "",
+                                "x": x,
+                                "y": y,
+                                "width": w,
+                                "height": h,
+                                "pid": app_pid,
+                            })
                     except Exception:
                         pass
         except Exception:
@@ -229,44 +439,48 @@ def _query_tree(Atspi, request):
         try:
             count = accessible.get_child_count()
             for i in range(min(count, max_children)):
+                if not budget_left():
+                    return
                 child = accessible.get_child_at_index(i)
-                recurse_elements(child, depth + 1)
+                recurse_elements(child, depth + 1, offset, app_pid)
         except Exception:
             pass
 
-    desktop_count = Atspi.get_desktop_count()
-    for d_idx in range(desktop_count):
-        desktop = Atspi.get_desktop(d_idx)
-        if not desktop:
+    for app, _name, app_pid in selected:
+        if not budget_left():
+            break
+        state["nodes"] += 1
+        try:
+            frame_count = min(app.get_child_count(), max_children)
+        except Exception:
             continue
-        app_count = desktop.get_child_count()
-        for a_idx in range(app_count):
-            app = desktop.get_child_at_index(a_idx)
-            if not app:
-                continue
+        for i in range(frame_count):
+            if not budget_left():
+                break
             try:
-                app_name = app.get_name() or ""
+                frame = app.get_child_at_index(i)
             except Exception:
-                app_name = "Unknown"
-
-            # Unconditional: the crash does not care why the app was selected,
-            # so an explicit target must not be able to opt back into it.
-            if app_name.strip().lower() in skipped:
                 continue
-
-            if (
-                target_app_name
-                and (
-                    not app_name.strip()
-                    or (target_app_name.lower() not in app_name.lower()
-                        and app_name.lower() not in target_app_name.lower())
-                )
-            ):
+            if not frame:
                 continue
+            offset = _frame_offset(frame, app_pid, windows, Atspi)
+            recurse_elements(frame, 1, offset, app_pid)
 
-            recurse_elements(app)
-
-    return elements
+    response = {
+        "elements": elements,
+        "matched_by": matched_by,
+        "skipped_targets": skipped_targets,
+        "dropped_outside_clip": state["dropped"],
+        "truncated": state["truncated"],
+    }
+    warnings = []
+    if not selected and not skipped_targets:
+        warnings.append("no accessible application matched the target")
+    if state["truncated"]:
+        warnings.append("accessibility tree truncated at the node/element budget")
+    if warnings:
+        response["warning"] = "; ".join(warnings)
+    return response
 
 
 def main():
@@ -327,7 +541,9 @@ def main():
         if mode == "focus":
             _emit({"status": "ok", "focused_item": _query_focus(Atspi)})
         else:
-            _emit({"status": "ok", "elements": _query_tree(Atspi, request)})
+            payload = _query_tree(Atspi, request)
+            payload["status"] = "ok"
+            _emit(payload)
     except Exception as e:
         _emit({"status": "error", "message": "%s: %s" % (type(e).__name__, e)})
 
