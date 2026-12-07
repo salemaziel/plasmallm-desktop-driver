@@ -25,6 +25,7 @@ import random
 import signal
 import argparse
 import queue
+import re
 import tempfile
 from typing import Callable, Dict, List, Optional, Set, Tuple, Union
 
@@ -1198,7 +1199,16 @@ _UNSET = object()
 POINTER_METHODS = ("click", "move", "move_mouse", "drag", "fill_text", "scroll")
 # Commands that inject no input, so a window list fetched before running them
 # is still accurate for windows_summary afterwards.
+CONFIRMATION_CROP_METHODS = (
+    "click", "move", "move_mouse", "drag", "fill_text", "input_text", "press_key",
+)
 NO_INPUT_METHODS = ("get_desktop_state", "set_operating_context", "reset_context")
+
+# KWin's internalId.toString(): a braced or bare UUID.  Anything else never
+# enters the id maps or a KWin script.
+KWIN_UUID_RE = re.compile(
+    r"^\{?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}?$"
+)
 
 KWIN_DBUS_PREAMBLE = (
     'function __plasmallm_reply(payload) {\n'
@@ -1255,6 +1265,14 @@ class PlasmallmDriverService(dbus.service.Object):
         self.command_queue = queue.Queue()
         self.command_lock = threading.Lock()
         self.session_lock = threading.RLock()
+        # Bumped whenever the session owner changes (guarded by session_lock).
+        # A command remembers the epoch it was authorized under and is dropped
+        # if the epoch has moved on.
+        self.session_epoch = 0
+        self._cmd_epoch = None
+        self._cmd_snapshot_malformed = False
+        self._query_malformed = False
+        self._last_crop_bounds = None
         self.worker_thread = threading.Thread(target=self._command_worker, daemon=True)
         self.worker_thread.start()
 
@@ -1316,11 +1334,21 @@ class PlasmallmDriverService(dbus.service.Object):
         self.SessionStatusChangedEx(active, reason)
 
     @dbus.service.method(
-        "com.joshuaroman.plasmallm.DesktopDriver", in_signature="s", out_signature=""
+        "com.joshuaroman.plasmallm.DesktopDriver", in_signature="s", out_signature="",
+        sender_keyword="sender",
     )
-    def ReceiveWindowsInfo(self, data):
+    def ReceiveWindowsInfo(self, data, sender=None):
         # Runs on the GLib main loop: no KWin calls, no waiting.  A reply is
-        # accepted only if it carries the req_id of the request in flight.
+        # accepted only from KWin's own connection and only if it carries the
+        # req_id of the request in flight.
+        try:
+            kwin_owner = str(self.session_bus.get_name_owner("org.kde.KWin"))
+        except dbus.DBusException as exc:
+            print(f"[Daemon] Ignoring ReceiveWindowsInfo: cannot resolve the KWin owner: {exc}")
+            return
+        if not sender or sender != kwin_owner:
+            print("[Daemon] Ignoring ReceiveWindowsInfo from a sender that is not KWin")
+            return
         try:
             msg = json.loads(str(data))
         except ValueError:
@@ -1597,6 +1625,7 @@ class PlasmallmDriverService(dbus.service.Object):
                 self._on_auth_result(request, "denied")
 
     def _set_session_owner(self, request):
+        self.session_epoch += 1
         self.token = request.token
         self.owner_pid = request.pid
         self.owner_name = request.sender
@@ -1774,6 +1803,7 @@ class PlasmallmDriverService(dbus.service.Object):
         request = self._owner_request
         if request and reason in ("denied", "timeout", "superseded"):
             self._cooldowns.record(request.identity)
+        self.session_epoch += 1
         reply_reason = reason if reason in ("denied", "timeout", "superseded", "portal_failed") else "stopped"
         self._resolve_start_callbacks(self._pending_start_callbacks, False, "", reply_reason)
         procs = (request.auth_proc if request else None, self.indicator_proc)
@@ -1861,6 +1891,18 @@ class PlasmallmDriverService(dbus.service.Object):
             self.operating_context_target = None
             self.operating_context_generation += 1
 
+    def _session_changed(self) -> bool:
+        """True if the session this command was authorized under is gone."""
+        with self.session_lock:
+            return self._cmd_epoch is None or self._cmd_epoch != self.session_epoch
+
+    def _session_changed_error(self) -> dict:
+        return {
+            "status": "error",
+            "error_code": "session_changed",
+            "message": "The session that sent this command ended before it could act.",
+        }
+
     def _run_kwin_script(self, script_name, js_body, timeout=1.5):
         """Run a throwaway KWin script and return its payload, or None.
 
@@ -1880,7 +1922,7 @@ class PlasmallmDriverService(dbus.service.Object):
             self._kwin_pending = request
             plugin_name = f"{script_name}_{request.req_id[:12]}"
             source = (
-                f'var __plasmallm_req_id = "{request.req_id}";\n'
+                f'var __plasmallm_req_id = {json.dumps(request.req_id)};\n'
                 + KWIN_DBUS_PREAMBLE
                 + js_body
             )
@@ -2155,15 +2197,16 @@ class PlasmallmDriverService(dbus.service.Object):
 
                 img = Image.alpha_composite(img, overlay).convert("RGB")
 
+            crop_bounds = None
             if opts.crop:
-                img = self._crop_to_context_fraction(img, opts.crop, from_context=True)
+                img, crop_bounds = self._crop_to_context_fraction(img, opts.crop)
 
             # Display scale factor reduction plus the requested scale (default 50% for token savings)
             img = self._resize_for_opts(img, opts)
 
             result = {"status": "success", "image_format": opts.fmt}
-            if opts.crop:
-                result["crop_bounds"] = dict(opts.crop)
+            if crop_bounds:
+                result["crop_bounds"] = crop_bounds
             if save_path:
                 saved = self._save_pil_to_file(img, save_path, opts.fmt, opts.quality_or(95))
                 if saved:
@@ -2240,7 +2283,7 @@ class PlasmallmDriverService(dbus.service.Object):
 
     def _kwin_windows_js(self) -> str:
         type_checks = "\n".join(
-            f'            if (flag(w, "{prop}")) return "{label}";'
+            f'            if (flag(w, {json.dumps(prop)})) return {json.dumps(label)};'
             for prop, label in self.KWIN_WINDOW_TYPES
         )
         return """
@@ -2331,6 +2374,10 @@ class PlasmallmDriverService(dbus.service.Object):
                 ww = float(window_data["width"])
                 wh = float(window_data["height"])
                 uuid_val = window_data["uuid"]
+                if not isinstance(uuid_val, str) or not KWIN_UUID_RE.fullmatch(uuid_val):
+                    raise ValueError("invalid window uuid")
+                if not all(math.isfinite(v) for v in (wx, wy, ww, wh)):
+                    raise ValueError("non-finite geometry")
                 is_normal = bool(window_data.get("normal", False))
                 try:
                     pid = int(window_data.get("pid", -1))
@@ -2377,6 +2424,7 @@ class PlasmallmDriverService(dbus.service.Object):
                 }
                 normal_list.append(normal_entry)
             except Exception as parse_e:
+                self._query_malformed = True
                 print(f"[Daemon] Warning: failed to parse window record {window_data!r}: {parse_e}")
 
         return normal_list, all_list
@@ -2441,7 +2489,11 @@ class PlasmallmDriverService(dbus.service.Object):
                 }
             elif ctx == "region" and self.operating_context_geometry:
                 fp = self._region_fingerprint(self.operating_context_geometry, all_list)
-                if self.operating_context_fingerprint != fp:
+                if self.operating_context_fingerprint is None:
+                    # First clean query for this region: it is the baseline,
+                    # not a change.
+                    self.operating_context_fingerprint = fp
+                elif self.operating_context_fingerprint != fp:
                     self.operating_context_fingerprint = fp
                     self.operating_context_generation += 1
                     changed = True
@@ -2456,10 +2508,16 @@ class PlasmallmDriverService(dbus.service.Object):
         """
         if not force and self._cmd_snapshot is not _UNSET:
             return self._cmd_snapshot
+        self._query_malformed = False
         result = self._query_kwin_windows()
         self._cmd_snapshot = result
         self._cmd_snapshot_is_post = post
+        self._cmd_snapshot_malformed = self._query_malformed
         if result is None:
+            self._cmd_query_failed = True
+        elif self._query_malformed:
+            # A record we could not read may be the tracked window, so the
+            # list cannot prove anything about the context: unknown, not lost.
             self._cmd_query_failed = True
         else:
             changed = self._apply_snapshot(result)
@@ -2817,6 +2875,11 @@ class PlasmallmDriverService(dbus.service.Object):
             ry1 = max(0, min(orig_h, int(y * scale_y_img)))
             rx2 = max(0, min(orig_w, int((x + w) * scale_x_img)))
             ry2 = max(0, min(orig_h, int((y + h) * scale_y_img)))
+            # A crop narrower than one physical pixel still captures that pixel.
+            if w > 0 and rx2 <= rx1 < orig_w:
+                rx2 = rx1 + 1
+            if h > 0 and ry2 <= ry1 < orig_h:
+                ry2 = ry1 + 1
 
             if rx2 <= rx1 or ry2 <= ry1:
                 return {"status": "error", "message": "Invalid crop bounds"}
@@ -2829,7 +2892,15 @@ class PlasmallmDriverService(dbus.service.Object):
             scale_x = 1.0
             scale_y = 1.0
             min_dim = min(crop_w, crop_h)
-            if min_dim > 0 and min_dim < 400:
+            if opts.scale_given or opts.native_dpi:
+                # Size from the original physical crop; the legacy 400 px
+                # minimum canvas would inflate it before the scale applied.
+                resized = self._resize_for_opts(cropped_img, opts)
+                scale_x = float(resized.width) / crop_w
+                scale_y = float(resized.height) / crop_h
+                crop_w, crop_h = resized.size
+                cropped_img = resized
+            elif min_dim > 0 and min_dim < 400:
                 scale = 400.0 / min_dim
                 crop_w_new = int(round(crop_w * scale))
                 crop_h_new = int(round(crop_h * scale))
@@ -3139,10 +3210,6 @@ class PlasmallmDriverService(dbus.service.Object):
                 cropped_img = cropped_img.convert("RGBA")
             cropped_img = Image.alpha_composite(cropped_img, overlay).convert("RGB")
 
-            # Region crops keep their physical-pixel size unless the caller asked for a scale.
-            if opts.scale_given:
-                cropped_img = self._resize_for_opts(cropped_img, opts)
-
             if return_pil:
                 return {"status": "success", "pil_image": cropped_img}
 
@@ -3176,6 +3243,7 @@ class PlasmallmDriverService(dbus.service.Object):
         opts=None,
     ):
         opts = opts or parse_capture_options({})
+        self._last_crop_bounds = None
         if wait_time > 0:
             time.sleep(wait_time)  # Wait for UI rendering/state update
 
@@ -3193,7 +3261,10 @@ class PlasmallmDriverService(dbus.service.Object):
 
         if opts.crop:
             # A caller-supplied crop replaces the automatic click/drag zone.
-            cx, cy, cw, ch = self._logical_crop_rect(opts.crop)
+            try:
+                (cx, cy, cw, ch), crop_bounds = self._map_context_crop(opts.crop)
+            except ValueError:
+                cw = ch = 0
             if cw > 0 and ch > 0:
                 res = self._execute_screenshot_region(
                     cx,
@@ -3211,6 +3282,7 @@ class PlasmallmDriverService(dbus.service.Object):
                     opts=opts,
                 )
                 if res.get("status") == "success":
+                    self._last_crop_bounds = crop_bounds
                     return res.get("pil_image") if return_pil else res.get("image")
         elif path is not None and len(path) > 0:
             # Drag bounding box with padding enclosing all points in the path
@@ -3322,6 +3394,7 @@ class PlasmallmDriverService(dbus.service.Object):
             opts=opts,
         )
         if res.get("status") == "success":
+            self._last_crop_bounds = res.get("crop_bounds")
             img_data = res.get("image")
             if return_pil and img_data:
                 return Image.open(io.BytesIO(base64.b64decode(img_data)))
@@ -3329,12 +3402,27 @@ class PlasmallmDriverService(dbus.service.Object):
 
         return None
 
-    def _capture_meta(self, opts) -> dict:
-        """Response fields describing how an image was encoded and cropped."""
+    def _capture_meta(self, opts, produced=True, bounds=None) -> dict:
+        """Response fields describing how an image was encoded and cropped.
+        Empty unless an image was produced; crop_bounds is the crop that was
+        really taken (None when the image was not cropped)."""
+        if not produced:
+            return {}
         meta = {"image_format": opts.fmt}
-        if opts.crop:
-            meta["crop_bounds"] = dict(opts.crop)
+        if bounds:
+            meta["crop_bounds"] = dict(bounds)
         return meta
+
+    def _confirmation_payload(self, img_after, img_full, params, opts) -> dict:
+        """The images list plus capture metadata, which is only attached when
+        an image was actually produced."""
+        images = self._encode_confirmation_pair(
+            img_after, img_full, save_paths=params.get("save_paths") if params else None, opts=opts
+        )
+        return {
+            "images": images,
+            **self._capture_meta(opts, produced=bool(images), bounds=self._last_crop_bounds),
+        }
 
     def _total_scale(self, opts) -> float:
         """Resize factor for a physical-pixel capture: logical pixels times opts.scale, or raw physical when native_dpi."""
@@ -3354,54 +3442,71 @@ class PlasmallmDriverService(dbus.service.Object):
             Image.Resampling.LANCZOS,
         )
 
-    def _logical_crop_rect(self, crop: dict) -> Tuple[int, int, int, int]:
-        """Convert a context-normalized crop to a logical-pixel (x, y, w, h) rect."""
+    def _map_context_crop(self, crop: dict) -> Tuple[Tuple[float, float, float, float], dict]:
+        """Map a context-normalized crop to the visible screen.
+
+        The crop is placed against the ORIGINAL context rectangle (which may
+        hang off the screen), then intersected with the screen.  Returns the
+        visible rectangle in logical screen pixels and the bounds of that
+        rectangle in the same 0-1000 context units the caller used.  Raises
+        ValueError when nothing of the crop is on screen.
+        """
         geom = self._get_operating_context_geometry()
+        screen_w = float(self.portal.width)
+        screen_h = float(self.portal.height)
         if geom:
             bx, by = float(geom["x"]), float(geom["y"])
-            bw, bh = float(geom["width"]), float(geom["height"])
+            bw, bh = max(1.0, float(geom["width"])), max(1.0, float(geom["height"]))
         else:
-            bx, by = 0.0, 0.0
-            bw, bh = float(self.portal.width), float(self.portal.height)
-        x = bx + crop["nx"] / 1000.0 * bw
-        y = by + crop["ny"] / 1000.0 * bh
-        return (
-            int(x),
-            int(y),
-            int(crop["nw"] / 1000.0 * bw),
-            int(crop["nh"] / 1000.0 * bh),
-        )
+            bx, by, bw, bh = 0.0, 0.0, max(1.0, screen_w), max(1.0, screen_h)
+        x1 = bx + crop["nx"] / 1000.0 * bw
+        y1 = by + crop["ny"] / 1000.0 * bh
+        x2 = x1 + crop["nw"] / 1000.0 * bw
+        y2 = y1 + crop["nh"] / 1000.0 * bh
+        vx1, vy1 = max(x1, 0.0), max(y1, 0.0)
+        vx2, vy2 = min(x2, screen_w), min(y2, screen_h)
+        if vx2 <= vx1 or vy2 <= vy1:
+            raise ValueError("the crop lies outside the visible screen")
+        bounds = {
+            "nx": round((vx1 - bx) / bw * 1000.0, 3),
+            "ny": round((vy1 - by) / bh * 1000.0, 3),
+            "nw": round((vx2 - vx1) / bw * 1000.0, 3),
+            "nh": round((vy2 - vy1) / bh * 1000.0, 3),
+        }
+        return (vx1, vy1, vx2 - vx1, vy2 - vy1), bounds
 
-    def _crop_to_context_fraction(self, img: Image.Image, crop: dict, from_context: bool = False) -> Image.Image:
-        """Crop *img* to a context-normalized sub-rectangle.
+    def _validate_capture_crop(self, opts) -> Optional[str]:
+        """Error text if opts.crop cannot produce an image, else None.  Run
+        before an action so a bad crop never follows a real click."""
+        if not opts.crop:
+            return None
+        try:
+            (_, _, w, h), _bounds = self._map_context_crop(opts.crop)
+        except ValueError as exc:
+            return f"Invalid crop: {exc}"
+        scale_factor = getattr(self.portal, "scale_factor", 1.0) or 1.0
+        if w * scale_factor < 1.0 or h * scale_factor < 1.0:
+            return "Invalid crop: it is smaller than one physical pixel"
+        return None
 
-        With from_context=False, *img* already covers exactly the operating context
-        (or the whole screen), so the crop is a plain fraction of it. With
-        from_context=True, *img* is a full-screen frame and the context rect is
-        applied first.
+    def _crop_to_context_fraction(self, img: Image.Image, crop: dict) -> Tuple[Image.Image, dict]:
+        """Crop a full-screen frame to a context-normalized sub-rectangle.
+
+        Returns the cropped image and the crop_bounds actually produced.
         """
+        (x, y, w, h), bounds = self._map_context_crop(crop)
         img_w, img_h = img.size
-        if from_context:
-            x, y, w, h = self._logical_crop_rect(crop)
-            sx = img_w / max(1.0, float(self.portal.width))
-            sy = img_h / max(1.0, float(self.portal.height))
-            box = (int(x * sx), int(y * sy), int((x + w) * sx), int((y + h) * sy))
-        else:
-            box = (
-                int(crop["nx"] / 1000.0 * img_w),
-                int(crop["ny"] / 1000.0 * img_h),
-                int((crop["nx"] + crop["nw"]) / 1000.0 * img_w),
-                int((crop["ny"] + crop["nh"]) / 1000.0 * img_h),
-            )
+        sx = img_w / max(1.0, float(self.portal.width))
+        sy = img_h / max(1.0, float(self.portal.height))
         box = (
-            max(0, min(img_w, box[0])),
-            max(0, min(img_h, box[1])),
-            max(0, min(img_w, box[2])),
-            max(0, min(img_h, box[3])),
+            max(0, min(img_w, int(round(x * sx)))),
+            max(0, min(img_h, int(round(y * sy)))),
+            max(0, min(img_w, int(round((x + w) * sx)))),
+            max(0, min(img_h, int(round((y + h) * sy)))),
         )
         if box[2] <= box[0] or box[3] <= box[1]:
             raise ValueError("crop is empty at this image size")
-        return img.crop(box)
+        return img.crop(box), bounds
 
     def _save_pil_to_file(
         self, img: Image.Image, filepath: str, fmt: str = "jpeg", quality: int = 85
@@ -3541,7 +3646,9 @@ class PlasmallmDriverService(dbus.service.Object):
             real_uuid = self.window_id_map.get(uuid_val)
             if not match or not real_uuid:
                 return {"status": "error", "message": f"Window with UUID {uuid_val} not found"}
-            with self.context_lock:
+            with self.session_lock, self.context_lock:
+                if self._session_changed():
+                    return self._session_changed_error()
                 self.operating_context_type = "window"
                 self.operating_context_uuid = real_uuid
                 self.operating_context_region = None
@@ -3585,14 +3692,20 @@ class PlasmallmDriverService(dbus.service.Object):
             "width": nw / 1000.0 * screen_w,
             "height": nh / 1000.0 * screen_h,
         }
-        with self.context_lock:
+        with self.session_lock, self.context_lock:
+            if self._session_changed():
+                return self._session_changed_error()
             self.operating_context_type = "region"
             self.operating_context_uuid = None
             self.operating_context_target = None
             self.operating_context_region = {"nx": nx, "ny": ny, "nw": nw, "nh": nh}
             self.operating_context_geometry = geometry
+            # Without a clean baseline the fingerprint stays None and the first
+            # good query initializes it (see _apply_snapshot).
             self.operating_context_fingerprint = (
-                self._region_fingerprint(geometry, snapshot[1]) if snapshot is not None else None
+                self._region_fingerprint(geometry, snapshot[1])
+                if snapshot is not None and not self._cmd_snapshot_malformed
+                else None
             )
             self.operating_context_generation += 1
         return {
@@ -3617,6 +3730,12 @@ class PlasmallmDriverService(dbus.service.Object):
                 refused = self._pointer_guard(params)
                 if refused:
                     return refused
+            if method in CONFIRMATION_CROP_METHODS:
+                # A crop that cannot produce an image must fail before the
+                # click or keystroke happens, not after.
+                crop_error = self._validate_capture_crop(parse_capture_options(params))
+                if crop_error:
+                    return {"status": "error", "message": crop_error}
         except Exception as e:
             return {"status": "error", "message": str(e)}
 
@@ -3631,6 +3750,10 @@ class PlasmallmDriverService(dbus.service.Object):
         return res
 
     def _execute_command_dispatch(self, method, params):
+        # The KWin refresh in execute_command_impl can take a while; a takeover
+        # may have happened meanwhile.  Check again right before acting.
+        if self._session_changed():
+            return self._session_changed_error()
         try:
             if method == "click":
                 if "nx" in params and "ny" in params:
@@ -3668,10 +3791,7 @@ class PlasmallmDriverService(dbus.service.Object):
                 return {
                     "status": "success",
                     "result": res,
-                    "images": self._encode_confirmation_pair(
-                        img_after, img_full, save_paths=params.get("save_paths") if params else None, opts=opts
-                    ),
-                    **self._capture_meta(opts),
+                    **self._confirmation_payload(img_after, img_full, params, opts),
                 }
 
             elif method in ("move", "move_mouse"):
@@ -3702,10 +3822,7 @@ class PlasmallmDriverService(dbus.service.Object):
                 return {
                     "status": "success",
                     "result": res,
-                    "images": self._encode_confirmation_pair(
-                        img_after, img_full, save_paths=params.get("save_paths") if params else None, opts=opts
-                    ),
-                    **self._capture_meta(opts),
+                    **self._confirmation_payload(img_after, img_full, params, opts),
                 }
 
             elif method == "drag":
@@ -3768,10 +3885,7 @@ class PlasmallmDriverService(dbus.service.Object):
                 return {
                     "status": "success",
                     "result": res,
-                    "images": self._encode_confirmation_pair(
-                        img_after, img_full, save_paths=params.get("save_paths") if params else None, opts=opts
-                    ),
-                    **self._capture_meta(opts),
+                    **self._confirmation_payload(img_after, img_full, params, opts),
                 }
 
             elif method == "fill_text":
@@ -3827,10 +3941,7 @@ class PlasmallmDriverService(dbus.service.Object):
                 return {
                     "status": "success",
                     "result": True,
-                    "images": self._encode_confirmation_pair(
-                        img_after, img_full, save_paths=params.get("save_paths") if params else None, opts=opts
-                    ),
-                    **self._capture_meta(opts),
+                    **self._confirmation_payload(img_after, img_full, params, opts),
                 }
 
             elif method == "input_text":
@@ -3858,10 +3969,7 @@ class PlasmallmDriverService(dbus.service.Object):
                 return {
                     "status": "success",
                     "result": res,
-                    "images": self._encode_confirmation_pair(
-                        img_after, img_full, save_paths=params.get("save_paths") if params else None, opts=opts
-                    ),
-                    **self._capture_meta(opts),
+                    **self._confirmation_payload(img_after, img_full, params, opts),
                 }
 
             elif method == "press_key":
@@ -3889,10 +3997,7 @@ class PlasmallmDriverService(dbus.service.Object):
                 return {
                     "status": "success",
                     "result": res,
-                    "images": self._encode_confirmation_pair(
-                        img_after, img_full, save_paths=params.get("save_paths") if params else None, opts=opts
-                    ),
-                    **self._capture_meta(opts),
+                    **self._confirmation_payload(img_after, img_full, params, opts),
                 }
 
             elif method == "get_desktop_state":
@@ -3944,7 +4049,13 @@ class PlasmallmDriverService(dbus.service.Object):
                 except Exception as e:
                     print(f"[Daemon] Failed to draw window badges: {e}")
 
-                if geom:
+                crop_bounds = None
+                if opts.crop:
+                    # A crop is placed against the original context rectangle,
+                    # so it is mapped from the full frame, not from a clipped
+                    # context image.
+                    img, crop_bounds = self._crop_to_context_fraction(img, opts.crop)
+                elif geom:
                     screen_w = self.portal.width
                     screen_h = self.portal.height
                     img_w, img_h = img.size
@@ -3966,9 +4077,6 @@ class PlasmallmDriverService(dbus.service.Object):
 
                     if x2 > x1 and y2 > y1:
                         img = img.crop((x1, y1, x2, y2))
-                if opts.crop:
-                    # img now covers the operating context (or the whole screen).
-                    img = self._crop_to_context_fraction(img, opts.crop)
                 img = self._resize_for_opts(img, opts)
 
                 save_path = params.get("save_path") if params else None
@@ -4002,7 +4110,10 @@ class PlasmallmDriverService(dbus.service.Object):
                 return self._set_operating_context(params)
 
             elif method == "reset_context":
-                self._reset_context_state()
+                with self.session_lock:
+                    if self._session_changed():
+                        return self._session_changed_error()
+                    self._reset_context_state()
                 return self.execute_command_impl("get_desktop_state", params)
 
             elif method == "scroll":
@@ -4057,7 +4168,7 @@ class PlasmallmDriverService(dbus.service.Object):
 
                 js_body = f"""
                 var windows = workspace.windowList();
-                var targetUuid = "{target_uuid}";
+                var targetUuid = {json.dumps(target_uuid)};
                 var success = false;
                 var appliedAction = "";
                 var errMsg = "";
@@ -4072,20 +4183,20 @@ class PlasmallmDriverService(dbus.service.Object):
                     if (uuid_str === targetUuid) {{
                         success = true;
                         try {{
-                            if ("{action}" === "minimize") {{
+                            if ({json.dumps(action)} === "minimize") {{
                                 w.minimized = true;
                                 appliedAction = "minimize";
-                            }} else if ("{action}" === "maximize") {{
+                            }} else if ({json.dumps(action)} === "maximize") {{
                                 w.setMaximize(true, true);
                                 appliedAction = "maximize";
-                            }} else if ("{action}" === "restore") {{
+                            }} else if ({json.dumps(action)} === "restore") {{
                                 w.minimized = false;
                                 w.setMaximize(false, false);
                                 appliedAction = "restore";
-                            }} else if ("{action}" === "close") {{
+                            }} else if ({json.dumps(action)} === "close") {{
                                 w.closeWindow();
                                 appliedAction = "close";
-                            }} else if ("{action}" === "move_resize") {{
+                            }} else if ({json.dumps(action)} === "move_resize") {{
                                 {js_geom_assignment}
                                 appliedAction = "move_resize";
                             }}
@@ -4152,6 +4263,7 @@ class PlasmallmDriverService(dbus.service.Object):
                 # A pending token is private until all start callbacks are granted.
                 with self.session_lock:
                     authorized = self.session_active and token == self.token and pid and pid == self.owner_pid
+                    epoch = self.session_epoch
                 if not authorized:
                     print(
                         "[D-Bus Method] ExecuteCommand failed: Not authenticated or session inactive"
@@ -4172,6 +4284,8 @@ class PlasmallmDriverService(dbus.service.Object):
                 params = req.get("params", {})
 
                 with self.command_lock:
+                    self._cmd_epoch = epoch
+                    self._cmd_snapshot_malformed = False
                     self._cmd_snapshot = _UNSET
                     self._cmd_snapshot_is_post = False
                     self._cmd_query_failed = False

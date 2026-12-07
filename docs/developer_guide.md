@@ -193,7 +193,7 @@ Invalid values return `{"status": "error", "message": ...}` before any input is 
 Save path rules: the resolved path must be under the user's home directory, `$XDG_RUNTIME_DIR`, the temp directory, or `$XDG_DATA_HOME`. An existing target must be a regular file starting with JPEG or PNG magic bytes (symlinks are resolved first). A `.jpg` / `.jpeg` / `.png` extension that disagrees with `format` is switched. If the path is rejected or the write fails, the daemon falls back to returning base64 in the same field, so clients should check whether the returned string is a path.
 
 ### `crop_bounds` and converting crop positions to clicks
-When `crop` is used the response includes `crop_bounds` = `{nx, ny, nw, nh}`, the clamped crop in context-normalized units. For a point at fractions `fx`, `fy` (0-1) across and down the returned image:
+When `crop` is used the response includes `crop_bounds` = `{nx, ny, nw, nh}`, the clamped crop in context-normalized units. The crop is placed against the whole context, including any part that is off screen, then cut to the visible screen, so `crop_bounds` is the part actually returned. A crop with nothing on screen is an error, reported before any click or key press happens. For a point at fractions `fx`, `fy` (0-1) across and down the returned image:
 
 ```
 click_nx = crop_bounds.nx + fx * crop_bounds.nw

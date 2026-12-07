@@ -49,6 +49,7 @@ pixels.
 import json
 import os
 import sys
+import time
 
 # Roles worth reporting to the model when no explicit list is requested.
 DEFAULT_ROLES = [
@@ -70,6 +71,24 @@ DEFAULT_MAX_ELEMENTS = 500
 FOCUS_MAX_DEPTH = 12
 FOCUS_MAX_CHILDREN = 50
 FOCUS_MAX_NODES = 2000
+
+# Hard ceilings.  A request may ask for less than the defaults but never more
+# than these, whatever the caller sends.
+HARD_MAX_DEPTH = 12
+HARD_MAX_CHILDREN = 100
+HARD_MAX_NODES = 5000
+HARD_MAX_ELEMENTS = 1000
+
+# Wall-clock budgets, kept under the daemon's own subprocess timeouts (5 s for
+# focus, 15 s for tree) so a slow application yields partial output instead of
+# a killed helper and nothing.
+TREE_TIME_BUDGET_S = 10.0
+FOCUS_TIME_BUDGET_S = 3.0
+
+# Process names (/proc/<pid>/comm) of the shell and compositor.  Matching the
+# process, not just the AT-SPI display name, covers a shell that registers with
+# a blank or different name.
+SHELL_PROCESS_NAMES = frozenset({"plasmashell", "kwin_wayland", "kwin_x11", "kwin_wayland_wr", "kwin"})
 
 # Applications whose accessible subtree must never be walked.
 #
@@ -108,12 +127,44 @@ def _skipped_apps():
     return names
 
 
-def _is_skipped(app, skipped):
+def _shell_pids():
+    """PIDs of the running shell and compositor, read from /proc/*/comm."""
+    pids = set()
     try:
-        name = app.get_name() or ""
-    except Exception:
-        return False
-    return name.strip().lower() in skipped
+        entries = os.listdir("/proc")
+    except OSError:
+        return pids
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            with open("/proc/%s/comm" % entry) as f:
+                comm = f.read().strip().lower()
+        except OSError:
+            continue
+        if comm in SHELL_PROCESS_NAMES:
+            pids.add(int(entry))
+    return pids
+
+
+def _blocked(name, pid, skipped, shell_pids):
+    """True if an application must never be walked: its name or process is the
+    shell/compositor, or it has neither a name nor a pid to prove otherwise."""
+    name = (name or "").strip().lower()
+    if name in skipped:
+        return True
+    if pid and pid in shell_pids:
+        return True
+    return not name and not pid
+
+
+def _label(name, pid):
+    return name or ("pid %d" % pid if pid else "unidentified application")
+
+
+def _is_skipped(app, skipped, shell_pids=frozenset()):
+    name, pid = _app_identity(app)
+    return _blocked(name, pid, skipped, shell_pids)
 
 # Bound each individual AT-SPI D-Bus round trip.  These are blocking calls into
 # other applications, so an unresponsive client would otherwise stall the whole
@@ -176,10 +227,18 @@ def _iter_apps(Atspi):
 
 
 def _query_focus(Atspi):
-    budget = {"nodes": 0}
+    budget = {"nodes": 0, "lookups": 0}
+    deadline = time.monotonic() + FOCUS_TIME_BUDGET_S
+
+    def exhausted():
+        return (
+            budget["nodes"] >= FOCUS_MAX_NODES
+            or budget["lookups"] >= FOCUS_MAX_NODES
+            or time.monotonic() >= deadline
+        )
 
     def find_focused(accessible, depth):
-        if not accessible or depth > FOCUS_MAX_DEPTH or budget["nodes"] >= FOCUS_MAX_NODES:
+        if not accessible or depth > FOCUS_MAX_DEPTH or exhausted():
             return None
         budget["nodes"] += 1
         try:
@@ -189,9 +248,14 @@ def _query_focus(Atspi):
         except Exception:
             return None
 
+        if depth >= FOCUS_MAX_DEPTH or exhausted():
+            return None
         try:
             count = min(accessible.get_child_count(), FOCUS_MAX_CHILDREN)
             for i in range(count):
+                if exhausted():
+                    return None
+                budget["lookups"] += 1
                 child = accessible.get_child_at_index(i)
                 res = find_focused(child, depth + 1)
                 if res:
@@ -201,9 +265,10 @@ def _query_focus(Atspi):
         return None
 
     skipped = _skipped_apps()
+    shell_pids = _shell_pids()
 
     for app in _iter_apps(Atspi):
-        if _is_skipped(app, skipped):
+        if _is_skipped(app, skipped, shell_pids):
             continue
         focused = find_focused(app, 0)
         if focused:
@@ -224,7 +289,7 @@ def _query_focus(Atspi):
                 "name": name,
                 "role": role,
             }
-        if budget["nodes"] >= FOCUS_MAX_NODES:
+        if exhausted():
             break
     return None
 
@@ -256,7 +321,7 @@ def _intersects(a, b):
     return ax < bx + bw and ax + aw > bx and ay < by + bh and ay + ah > by
 
 
-def _select_apps(apps, request, skipped):
+def _select_apps(apps, request, skipped, shell_pids=frozenset()):
     """Pick which applications to walk, in order of confidence.
 
     apps: list of (accessible, name, pid).
@@ -276,15 +341,15 @@ def _select_apps(apps, request, skipped):
     candidate_pids = request.get("candidate_pids")
     has_target = bool(target_pid > 0 or classes or title)
 
-    def is_skipped(name):
-        return name.lower() in skipped
+    def is_skipped(app):
+        return _blocked(app[1], app[2], skipped, shell_pids)
 
     def stage(predicate, label):
         hits = [a for a in apps if predicate(a)]
         if not hits:
             return None
-        safe = [a for a in hits if not is_skipped(a[1])]
-        blocked = sorted({a[1] for a in hits if is_skipped(a[1])})
+        safe = [a for a in hits if not is_skipped(a)]
+        blocked = sorted({_label(a[1], a[2]) for a in hits if is_skipped(a)})
         if safe:
             return safe, label, blocked
         return [], label, blocked
@@ -310,8 +375,8 @@ def _select_apps(apps, request, skipped):
     for app in apps:
         if candidate_pids is not None and app[2] not in candidate_pids:
             continue
-        if is_skipped(app[1]):
-            blocked.append(app[1])
+        if is_skipped(app):
+            blocked.append(_label(app[1], app[2]))
             continue
         selected.append(app)
     label = "fallback" if has_target or candidate_pids is not None else "all"
@@ -319,7 +384,8 @@ def _select_apps(apps, request, skipped):
 
 
 def _frame_offset(frame, app_pid, windows, Atspi):
-    """(dx, dy) to add to this frame's extents so they are screen pixels.
+    """((dx, dy), ambiguous): the shift to add to this frame's extents so they
+    are screen pixels, and whether the frame could not be tied to one window.
 
     A Wayland client does not know where its window sits on screen, so
     toolkits guess.  Observed on KDE Plasma 6 (see the Phase 3 report):
@@ -328,53 +394,59 @@ def _frame_offset(frame, app_pid, windows, Atspi):
       * Qt frames can report a global origin that is off by a fixed amount
         (a panel strut), with the right width;
       * some Electron windows are exactly right.
-    KWin's window rectangle is the reference.  Shift the frame onto it when
-      - the frame sits at (0, 0) and the KWin window does not, or
-      - the frame has the same width as an unambiguously matched KWin window
-        but a different origin.
-    Otherwise leave it alone.
+    KWin's window rectangle is the reference, but only a UNIQUE match may move
+    a frame: the process has one window, or exactly one of its windows matches
+    the frame by title (or, failing that, by width).  Then shift the frame when
+      - it sits at (0, 0) and the KWin window does not, or
+      - it has the same width as the matched window but a different origin.
+    With several candidate windows and no unique match nothing is shifted and
+    the caller reports the ambiguity.
     """
     if not windows:
-        return (0.0, 0.0)
+        return (0.0, 0.0), False
     try:
         box = frame.get_extents(Atspi.CoordType.SCREEN)
         fx, fy, fw = float(box.x), float(box.y), float(box.width)
     except Exception:
-        return (0.0, 0.0)
+        return (0.0, 0.0), False
     try:
         frame_name = (frame.get_name() or "").strip().lower()
     except Exception:
         frame_name = ""
     mine = [w for w in windows if _int(w.get("pid"), 0) == app_pid and _rect(w) is not None]
     if not mine:
-        return (0.0, 0.0)
-    chosen = None
-    for w in mine:
+        return (0.0, 0.0), False
+
+    def title_matches(w):
         wt = str(w.get("title") or "").strip().lower()
-        if frame_name and wt and (wt == frame_name or wt.startswith(frame_name) or frame_name.startswith(wt)):
-            chosen = w
-            break
-    unambiguous = chosen is not None or len(mine) == 1
-    if chosen is None:
-        chosen = mine[0]
-    wx, wy, ww, _wh = _rect(chosen)
+        return bool(frame_name and wt and (wt == frame_name or wt.startswith(frame_name) or frame_name.startswith(wt)))
+
+    candidates = [w for w in mine if title_matches(w)] or mine
+    if len(candidates) > 1:
+        same_width = [w for w in candidates if abs(_rect(w)[2] - fw) <= 2.0]
+        if len(same_width) == 1:
+            candidates = same_width
+    if len(candidates) != 1:
+        return (0.0, 0.0), True
+    wx, wy, ww, _wh = _rect(candidates[0])
 
     at_origin = abs(fx) <= 1.0 and abs(fy) <= 1.0
     moved = abs(wx - fx) > 1.0 or abs(wy - fy) > 1.0
     if at_origin and moved:
-        return (wx, wy)
-    if unambiguous and moved and abs(ww - fw) <= 2.0:
-        return (wx - fx, wy - fy)
-    return (0.0, 0.0)
+        return (wx, wy), False
+    if moved and abs(ww - fw) <= 2.0:
+        return (wx - fx, wy - fy), False
+    return (0.0, 0.0), False
 
 
 def _query_tree(Atspi, request):
     """Walk the selected applications and return the response payload."""
     roles = request.get("roles") or DEFAULT_ROLES
-    max_depth = _int(request.get("max_depth"), DEFAULT_MAX_DEPTH)
-    max_children = _int(request.get("max_children"), DEFAULT_MAX_CHILDREN)
-    max_nodes = _int(request.get("max_nodes"), DEFAULT_MAX_NODES)
-    max_elements = _int(request.get("max_elements"), DEFAULT_MAX_ELEMENTS)
+    max_depth = max(0, min(HARD_MAX_DEPTH, _int(request.get("max_depth"), DEFAULT_MAX_DEPTH)))
+    max_children = max(1, min(HARD_MAX_CHILDREN, _int(request.get("max_children"), DEFAULT_MAX_CHILDREN)))
+    max_nodes = max(1, min(HARD_MAX_NODES, _int(request.get("max_nodes"), DEFAULT_MAX_NODES)))
+    max_elements = max(1, min(HARD_MAX_ELEMENTS, _int(request.get("max_elements"), DEFAULT_MAX_ELEMENTS)))
+    deadline = time.monotonic() + TREE_TIME_BUDGET_S
     clip = _rect(request.get("clip_rect") or {})
     windows = request.get("windows") or []
     candidate = request.get("candidate_pids")
@@ -384,19 +456,28 @@ def _query_tree(Atspi, request):
 
     role_set = set(roles)
     skipped = _skipped_apps()
+    shell_pids = _shell_pids()
 
     apps = []
     for app in _iter_apps(Atspi):
         name, pid = _app_identity(app)
         apps.append((app, name, pid))
 
-    selected, matched_by, skipped_targets = _select_apps(apps, request, skipped)
+    selected, matched_by, skipped_targets = _select_apps(apps, request, skipped, shell_pids)
 
     elements = []
-    state = {"nodes": 0, "dropped": 0, "truncated": False}
+    state = {"nodes": 0, "lookups": 0, "dropped": 0, "truncated": False}
+    ambiguous_pids = set()
 
     def budget_left():
-        if state["nodes"] >= max_nodes or len(elements) >= max_elements:
+        # Child lookups are AT-SPI round trips too, so they spend the same
+        # budget as visited nodes; the clock bounds a slow application.
+        if (
+            state["nodes"] >= max_nodes
+            or state["lookups"] >= max_nodes
+            or len(elements) >= max_elements
+            or time.monotonic() >= deadline
+        ):
             state["truncated"] = True
             return False
         return True
@@ -436,11 +517,15 @@ def _query_tree(Atspi, request):
         except Exception:
             pass
 
+        # Nothing below the depth limit is ever used, so do not ask for it.
+        if depth >= max_depth or not budget_left():
+            return
         try:
             count = accessible.get_child_count()
             for i in range(min(count, max_children)):
                 if not budget_left():
                     return
+                state["lookups"] += 1
                 child = accessible.get_child_at_index(i)
                 recurse_elements(child, depth + 1, offset, app_pid)
         except Exception:
@@ -457,13 +542,16 @@ def _query_tree(Atspi, request):
         for i in range(frame_count):
             if not budget_left():
                 break
+            state["lookups"] += 1
             try:
                 frame = app.get_child_at_index(i)
             except Exception:
                 continue
             if not frame:
                 continue
-            offset = _frame_offset(frame, app_pid, windows, Atspi)
+            offset, ambiguous = _frame_offset(frame, app_pid, windows, Atspi)
+            if ambiguous:
+                ambiguous_pids.add(app_pid)
             recurse_elements(frame, 1, offset, app_pid)
 
     response = {
@@ -477,7 +565,13 @@ def _query_tree(Atspi, request):
     if not selected and not skipped_targets:
         warnings.append("no accessible application matched the target")
     if state["truncated"]:
-        warnings.append("accessibility tree truncated at the node/element budget")
+        warnings.append("accessibility tree truncated at the node/element/time budget")
+    if ambiguous_pids:
+        warnings.append(
+            "could not tie an accessible frame to one window for pid %s; "
+            "its element positions were not shifted and may be window-relative"
+            % ", ".join(str(p) for p in sorted(ambiguous_pids))
+        )
     if warnings:
         response["warning"] = "; ".join(warnings)
     return response

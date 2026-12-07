@@ -256,13 +256,15 @@ class FakeSelf:
     def __init__(self, scale_factor=1.0, width=1000, height=500):
         self.portal = types.SimpleNamespace(scale_factor=scale_factor, width=width, height=height)
         self.operating_context_uuid = None
+        self.geom = None
 
     def _get_operating_context_geometry(self):
-        return None
+        return self.geom
 
     _total_scale = Service._total_scale
     _resize_for_opts = Service._resize_for_opts
-    _logical_crop_rect = Service._logical_crop_rect
+    _map_context_crop = Service._map_context_crop
+    _validate_capture_crop = Service._validate_capture_crop
     _crop_to_context_fraction = Service._crop_to_context_fraction
     _capture_meta = Service._capture_meta
     _save_pil_to_file = Service._save_pil_to_file
@@ -283,12 +285,29 @@ class ImageHelperTests(unittest.TestCase):
     def test_crop_rect_and_bounds_metadata(self):
         fake = FakeSelf()
         opts = parse_capture_options({"crop": {"nx": 500, "ny": 0, "nw": 500, "nh": 1000}})
-        self.assertEqual(fake._logical_crop_rect(opts.crop), (500, 0, 500, 500))
-        self.assertEqual(fake._capture_meta(opts)["crop_bounds"], opts.crop)
+        rect, bounds = fake._map_context_crop(opts.crop)
+        self.assertEqual(rect, (500, 0, 500, 500))
+        self.assertEqual(fake._capture_meta(opts, bounds=bounds)["crop_bounds"], opts.crop)
         self.assertEqual(fake._capture_meta(parse_capture_options({})), {"image_format": "jpeg"})
+        self.assertEqual(fake._capture_meta(opts, produced=False), {})
         img = Image.new("RGB", (400, 200))
-        self.assertEqual(fake._crop_to_context_fraction(img, opts.crop).size, (200, 200))
-        self.assertEqual(fake._crop_to_context_fraction(img, opts.crop, from_context=True).size, (200, 200))
+        cropped, got = fake._crop_to_context_fraction(img, opts.crop)
+        self.assertEqual(cropped.size, (200, 200))
+        self.assertEqual(got, opts.crop)
+
+    def test_crop_on_partly_offscreen_context(self):
+        fake = FakeSelf()  # 1000 x 500 screen
+        fake.geom = {"x": -200.0, "y": 0.0, "width": 1000.0, "height": 500.0}
+        opts = parse_capture_options({"crop": {"nx": 0, "ny": 0, "nw": 500, "nh": 1000}})
+        rect, bounds = fake._map_context_crop(opts.crop)
+        # Left half of the 1000 px context is x -200..300; 0..300 is on screen.
+        self.assertEqual(rect, (0.0, 0.0, 300.0, 500.0))
+        self.assertEqual(bounds, {"nx": 200.0, "ny": 0.0, "nw": 300.0, "nh": 1000.0})
+        self.assertIsNone(fake._validate_capture_crop(opts))
+        off = parse_capture_options({"crop": {"nx": 0, "ny": 0, "nw": 100, "nh": 1000}})
+        with self.assertRaises(ValueError):
+            fake._map_context_crop(off.crop)
+        self.assertIn("outside", fake._validate_capture_crop(off))
 
     def test_encoding_formats_and_saved_path(self):
         fake = FakeSelf()
@@ -415,6 +434,42 @@ class A11yHelperTreeTests(unittest.TestCase):
         res = a11y._query_tree(fake_atspi(shell, other), {})
         self.assertEqual(self.names(res), ["k"])
 
+    def test_shell_process_is_skipped_even_with_a_blank_name(self):
+        shell = app_with("", 4242, button("panel", (0, 0, 5, 5)), walkable=False)
+        other = app_with("Kate", 22, button("k", (0, 0, 5, 5)))
+        real = a11y._shell_pids
+        a11y._shell_pids = lambda: {4242}
+        try:
+            res = a11y._query_tree(fake_atspi(shell, other), {})
+            self.assertEqual(self.names(res), ["k"])
+            res = a11y._query_tree(fake_atspi(shell, other), {"target_pid": 4242})
+            self.assertEqual(res["elements"], [])
+            self.assertEqual(res["skipped_targets"], ["pid 4242"])
+            # focus mode never walks it either
+            self.assertTrue(a11y._is_skipped(shell, a11y._skipped_apps(), {4242}))
+        finally:
+            a11y._shell_pids = real
+
+    def test_ambiguous_frame_is_not_shifted_and_is_reported(self):
+        gtk = app_with("GTK", 5, button("r", (10, 20, 30, 30)))
+        gtk.children[0].rect = (0, 0, 500, 500)
+        res = a11y._query_tree(fake_atspi(gtk), {"windows": [
+            {"pid": 5, "title": "A", "x": 100, "y": 200, "width": 500, "height": 500},
+            {"pid": 5, "title": "B", "x": 900, "y": 300, "width": 500, "height": 500}]})
+        self.assertEqual((res["elements"][0]["x"], res["elements"][0]["y"]), (10, 20))
+        self.assertIn("pid 5", res["warning"])
+
+    def test_requested_limits_are_clamped_and_depth_limit_stops_lookups(self):
+        deep = button("deep", (0, 0, 5, 5))
+        mid = FakeAccessible("mid", children=[deep])
+        frame = FakeAccessible("f", children=[mid])
+        app = FakeAccessible("A", role="application", pid=1, children=[frame])
+        res = a11y._query_tree(fake_atspi(app), {"max_depth": 2, "max_nodes": 10 ** 9, "max_elements": 10 ** 9})
+        self.assertEqual(res["elements"], [])
+        self.assertEqual(deep.visited, 0)
+        res = a11y._query_tree(fake_atspi(app), {"max_depth": 10 ** 6})
+        self.assertEqual(self.names(res), ["deep"])
+
     def test_candidate_pids_and_clip_rect_bound_the_fallback(self):
         inside = app_with("A", 1, button("in", (10, 10, 20, 20)), button("out", (900, 900, 20, 20)),
                           button("flat", (10, 10, 0, 0)))
@@ -521,14 +576,31 @@ class ContextTests(unittest.TestCase):
         self.assertIsNone(fake._pointer_guard({}))
 
     def test_reply_with_wrong_request_id_is_ignored(self):
-        fake = types.SimpleNamespace(_kwin_pending=driver._KWinRequest())
+        bus = types.SimpleNamespace(get_name_owner=lambda name: ":1.5")
+        fake = types.SimpleNamespace(_kwin_pending=driver._KWinRequest(), session_bus=bus)
         pending = fake._kwin_pending
-        Service.ReceiveWindowsInfo(fake, json.dumps({"req_id": "stale", "payload": [1]}))
+        Service.ReceiveWindowsInfo(fake, json.dumps({"req_id": "stale", "payload": [1]}), sender=":1.5")
         self.assertFalse(pending.event.is_set())
-        Service.ReceiveWindowsInfo(fake, "not json")
-        Service.ReceiveWindowsInfo(fake, json.dumps({"req_id": pending.req_id, "payload": [1]}))
+        Service.ReceiveWindowsInfo(fake, "not json", sender=":1.5")
+        Service.ReceiveWindowsInfo(fake, json.dumps({"req_id": pending.req_id, "payload": [1]}), sender=":1.5")
         self.assertTrue(pending.event.is_set())
         self.assertEqual(pending.payload, [1])
+
+    def test_reply_from_a_non_kwin_sender_is_ignored(self):
+        bus = types.SimpleNamespace(get_name_owner=lambda name: ":1.5")
+        fake = types.SimpleNamespace(_kwin_pending=driver._KWinRequest(), session_bus=bus)
+        pending = fake._kwin_pending
+        msg = json.dumps({"req_id": pending.req_id, "payload": [1]})
+        Service.ReceiveWindowsInfo(fake, msg, sender=":1.99")
+        Service.ReceiveWindowsInfo(fake, msg)
+        self.assertFalse(pending.event.is_set())
+
+    def test_uuid_pattern_rejects_script_breaking_values(self):
+        ok = "{1b4e28ba-2fa1-11d2-883f-0016d3cca427}"
+        self.assertTrue(driver.KWIN_UUID_RE.fullmatch(ok))
+        self.assertTrue(driver.KWIN_UUID_RE.fullmatch(ok.strip("{}")))
+        for bad in (ok + "\n", '"; evil(); "', "", ok[:-2]):
+            self.assertFalse(driver.KWIN_UUID_RE.fullmatch(bad))
 
     def test_a11y_backoff_is_per_mode(self):
         driver._a11y_retry_after["focus"] = 0.0
