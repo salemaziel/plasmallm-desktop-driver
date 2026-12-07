@@ -20,8 +20,6 @@ class DesktopDriverTestClient:
         self.bus = None
         self.interface = None
         self.token = None
-        self.authorized_event = asyncio.Event()
-        self.authorized_status = False
 
     async def connect(self):
         """Connect to the D-Bus session bus and retrieve the DesktopDriver interface."""
@@ -41,33 +39,33 @@ class DesktopDriverTestClient:
     def _handle_status_change(self, status: bool):
         """Signal handler callback for SessionStatusChanged."""
         print(f"\n[Signal Received] SessionStatusChanged: {status}")
-        self.authorized_status = status
-        self.authorized_event.set()
 
-    async def start_session(self, client_token: str = "") -> bool:
-        """Call StartSession and wait for user approval signal."""
-        print(f"[*] Calling StartSession(client_token='{client_token}')...")
-        success, token = await self.interface.call_start_session(client_token)
-        print(f"[+] StartSession returned success={success}, token='{token}'")
-        self.token = token
+    async def start_session(self, client_token: str = "", force: bool = False) -> bool:
+        """Call StartSession or StartSessionEx with a 90-second timeout."""
+        if force:
+            print(f"[*] Calling StartSessionEx(client_token='{client_token}', force=True)...")
+            result = await asyncio.wait_for(
+                self.interface.call_start_session_ex(client_token, True), timeout=90.0
+            )
+            success, token, reason, detail_json = result
+            print(
+                f"[+] StartSessionEx returned success={success}, token='{token}', "
+                f"reason='{reason}', detail_json={detail_json}"
+            )
+        else:
+            print(f"[*] Calling StartSession(client_token='{client_token}')...")
+            success, token = await asyncio.wait_for(
+                self.interface.call_start_session(client_token), timeout=90.0
+            )
+            print(f"[+] StartSession returned success={success}, token='{token}'")
 
         if not success:
             print("[-] StartSession call failed.")
             return False
 
-        print("[*] Waiting for user authorization (via system consent dialog)...")
-        # Wait up to 60 seconds for the user to approve or deny
-        try:
-            await asyncio.wait_for(self.authorized_event.wait(), timeout=60.0)
-            if self.authorized_status:
-                print("[+] Session authorized successfully by user!")
-                return True
-            else:
-                print("[-] Session authorization was denied by user.")
-                return False
-        except asyncio.TimeoutError:
-            print("[-] Timeout waiting for user authorization.")
-            return False
+        self.token = token
+        print("[+] Session authorized successfully by user!")
+        return True
 
     async def execute_command(self, method: str, params: dict = None) -> dict:
         """Send a JSON-RPC command to the driver via ExecuteCommand."""
@@ -262,6 +260,11 @@ async def main():
     group.add_argument("--automated", action="store_true", help="Run automated test suite")
     group.add_argument("--interactive", action="store_true", help="Run interactive shell")
     parser.add_argument("--token", type=str, default="", help="Client token for StartSession")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Request an approved takeover through StartSessionEx",
+    )
     
     args = parser.parse_args()
 
@@ -271,7 +274,7 @@ async def main():
         await client.connect()
         
         # Start the session and wait for user approval
-        authorized = await client.start_session(client_token=args.token)
+        authorized = await client.start_session(client_token=args.token, force=args.force)
         if not authorized:
             print("[-] Unable to proceed without session authorization.")
             return

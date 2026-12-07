@@ -14,6 +14,7 @@ check:
 
 INSTALL_PY_FILES := \
 	plasmallm-desktop-driver.py \
+	plasmallm_driver_helpers.py \
 	plasmallm-auth-dialog.py \
 	plasmallm-indicator.py \
 	plasmallm-a11y-helper.py \

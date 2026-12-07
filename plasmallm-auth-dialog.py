@@ -128,7 +128,7 @@ def get_native_stylesheet(app):
 
 
 class AuthDialog(QWidget):
-    def __init__(self, app_name, pid):
+    def __init__(self, app_name, pid, replaces_app="", replaces_pid=""):
         super().__init__()
         self.setWindowTitle("PlasmaLLM Client Connection Request")
         self.resize(550, 390)
@@ -141,7 +141,7 @@ class AuthDialog(QWidget):
             | Qt.WindowType.WindowTitleHint
         )
 
-        self.setup_ui(app_name, pid)
+        self.setup_ui(app_name, pid, replaces_app, replaces_pid)
         self.center_on_screen()
 
         # Watchdog timer to automatically close if the daemon dies/crashes
@@ -159,7 +159,7 @@ class AuthDialog(QWidget):
         except Exception:
             sys.exit(1)
 
-    def setup_ui(self, app_name, pid):
+    def setup_ui(self, app_name, pid, replaces_app, replaces_pid):
         # Apply the native stylesheet
         self.setStyleSheet(get_native_stylesheet(QApplication.instance()))
 
@@ -216,6 +216,17 @@ class AuthDialog(QWidget):
         lbl_app = QLabel(app_text)
         lbl_app.setWordWrap(True)
         content_layout.addWidget(lbl_app)
+
+        if replaces_app or replaces_pid:
+            replaced_client = html.escape(replaces_app or "the current client")
+            if replaces_pid:
+                replaced_client += f" (PID: {html.escape(str(replaces_pid))})"
+            lbl_replace = QLabel(
+                f"Authorizing this request will end <b>{replaced_client}</b>'s session."
+            )
+            lbl_replace.setObjectName("warning")
+            lbl_replace.setWordWrap(True)
+            content_layout.addWidget(lbl_replace)
 
         # Permissions List Box
         permissions_box = QFrame()
@@ -299,9 +310,11 @@ def main():
 
     app_name = os.environ.get("PLASMALLM_APP_NAME", args.app)
     pid = os.environ.get("PLASMALLM_PID", args.pid)
+    replaces_app = os.environ.get("PLASMALLM_REPLACES_APP", "")
+    replaces_pid = os.environ.get("PLASMALLM_REPLACES_PID", "")
 
     app = QApplication(sys.argv)
-    dialog = AuthDialog(app_name, pid)
+    dialog = AuthDialog(app_name, pid, replaces_app, replaces_pid)
     dialog.show()
     sys.exit(app.exec())
 

@@ -8,6 +8,9 @@ Companion daemon for plasmallm KDE widget.
 Handles Wayland input injection and screenshot capabilities over D-Bus.
 """
 
+from collections import deque
+from dataclasses import dataclass
+import hashlib
 import sys
 import os
 import uuid
@@ -23,7 +26,9 @@ import signal
 import argparse
 import queue
 import tempfile
-from typing import Optional, Tuple, List
+from typing import Callable, List, Optional, Tuple, Union
+
+from plasmallm_driver_helpers import CooldownTracker, parse_interpreter_script
 
 try:
     import dbus
@@ -277,12 +282,58 @@ class PortalRemoteDesktop:
         self.height = 1080
         self.scale_factor = 1.0
         self.pending_callback = None
+        self.negotiating = False
+        self._negotiation_timeout = None
         self.current_x = None
         self.current_y = None
 
     def start(self, on_ready_callback):
+        self.negotiating = True
         self.pending_callback = on_ready_callback
+        # Leave time for the consent dialog within the client's 90-second deadline.
+        self._negotiation_timeout = GLib.timeout_add_seconds(25, self._on_negotiation_timeout)
         self.create_session()
+
+    def _on_negotiation_timeout(self):
+        self._negotiation_timeout = None
+        print("[Portal] Negotiation timed out.")
+        self.close()
+        return False
+
+    def _finish_negotiation(self, ok):
+        self.negotiating = False
+        if self._negotiation_timeout is not None:
+            GLib.source_remove(self._negotiation_timeout)
+            self._negotiation_timeout = None
+        callback = self.pending_callback
+        self.pending_callback = None
+        if callback:
+            callback(ok)
+
+    def _request(self, method, args, path_attr, receiver):
+        negotiation = self._negotiation_timeout
+
+        def on_request_path(path):
+            if self._negotiation_timeout != negotiation:
+                return
+            try:
+                setattr(self, path_attr, path)
+                self.bus.add_signal_receiver(
+                    receiver, signal_name="Response",
+                    dbus_interface="org.freedesktop.portal.Request", path=path,
+                )
+            except Exception as exc:
+                on_error(exc)
+
+        def on_error(exc):
+            if self._negotiation_timeout == negotiation:
+                print(f"[Portal] Request {path_attr} failed: {exc}")
+                self.close()
+
+        try:
+            method(*args, reply_handler=on_request_path, error_handler=on_error)
+        except Exception as exc:
+            on_error(exc)
 
     def create_session(self):
         token = str(uuid.uuid4()).replace("-", "")
@@ -291,19 +342,10 @@ class PortalRemoteDesktop:
             "handle_token": dbus.String(f"plm_req_{token}", variant_level=1),
         }
 
-        try:
-            req_path = self.remote_desktop.CreateSession(options)
-            self._req_path_create = req_path
-            self.bus.add_signal_receiver(
-                self.on_create_session_response,
-                signal_name="Response",
-                dbus_interface="org.freedesktop.portal.Request",
-                path=req_path,
-            )
-        except Exception as e:
-            print("[Portal] Error calling CreateSession:", e)
-            if self.pending_callback:
-                self.pending_callback(False)
+        self._request(
+            self.remote_desktop.CreateSession, (options,),
+            "_req_path_create", self.on_create_session_response,
+        )
 
     def on_create_session_response(self, response_code, results):
         if hasattr(self, "_req_path_create") and self._req_path_create:
@@ -320,8 +362,6 @@ class PortalRemoteDesktop:
                     f"[Portal] Failed to create session. Response code: {response_code}"
                 )
                 self.close()
-                if self.pending_callback:
-                    self.pending_callback(False)
                 return
 
             self.session_handle = results.get("session_handle")
@@ -329,8 +369,7 @@ class PortalRemoteDesktop:
             self.select_sources()
         except Exception as e:
             print("[Portal] Error in create session response:", e)
-            if self.pending_callback:
-                self.pending_callback(False)
+            self.close()
 
     def select_sources(self):
         token = str(uuid.uuid4()).replace("-", "")
@@ -340,19 +379,10 @@ class PortalRemoteDesktop:
             "multiple": dbus.Boolean(False, variant_level=1),
         }
 
-        try:
-            req_path = self.screencast.SelectSources(self.session_handle, options)
-            self._req_path_select_sources = req_path
-            self.bus.add_signal_receiver(
-                self.on_select_sources_response,
-                signal_name="Response",
-                dbus_interface="org.freedesktop.portal.Request",
-                path=req_path,
-            )
-        except Exception as e:
-            print("[Portal] Error calling SelectSources:", e)
-            if self.pending_callback:
-                self.pending_callback(False)
+        self._request(
+            self.screencast.SelectSources, (self.session_handle, options),
+            "_req_path_select_sources", self.on_select_sources_response,
+        )
 
     def on_select_sources_response(self, response_code, results):
         if hasattr(self, "_req_path_select_sources") and self._req_path_select_sources:
@@ -369,15 +399,12 @@ class PortalRemoteDesktop:
                     f"[Portal] Failed to select sources. Response code: {response_code}"
                 )
                 self.close()
-                if self.pending_callback:
-                    self.pending_callback(False)
                 return
 
             self.select_devices()
         except Exception as e:
             print("[Portal] Error in select sources response:", e)
-            if self.pending_callback:
-                self.pending_callback(False)
+            self.close()
 
     def select_devices(self):
         token = str(uuid.uuid4()).replace("-", "")
@@ -386,19 +413,10 @@ class PortalRemoteDesktop:
             "types": dbus.UInt32(3, variant_level=1),  # 1 = Keyboard, 2 = Pointer -> 3
         }
 
-        try:
-            req_path = self.remote_desktop.SelectDevices(self.session_handle, options)
-            self._req_path_select_devices = req_path
-            self.bus.add_signal_receiver(
-                self.on_select_devices_response,
-                signal_name="Response",
-                dbus_interface="org.freedesktop.portal.Request",
-                path=req_path,
-            )
-        except Exception as e:
-            print("[Portal] Error calling SelectDevices:", e)
-            if self.pending_callback:
-                self.pending_callback(False)
+        self._request(
+            self.remote_desktop.SelectDevices, (self.session_handle, options),
+            "_req_path_select_devices", self.on_select_devices_response,
+        )
 
     def on_select_devices_response(self, response_code, results):
         if hasattr(self, "_req_path_select_devices") and self._req_path_select_devices:
@@ -415,33 +433,21 @@ class PortalRemoteDesktop:
                     f"[Portal] Failed to select devices. Response code: {response_code}"
                 )
                 self.close()
-                if self.pending_callback:
-                    self.pending_callback(False)
                 return
 
             self.start_session()
         except Exception as e:
             print("[Portal] Error in select devices response:", e)
-            if self.pending_callback:
-                self.pending_callback(False)
+            self.close()
 
     def start_session(self):
         token = str(uuid.uuid4()).replace("-", "")
         options = {"handle_token": dbus.String(f"plm_req_{token}", variant_level=1)}
 
-        try:
-            req_path = self.remote_desktop.Start(self.session_handle, "", options)
-            self._req_path_start = req_path
-            self.bus.add_signal_receiver(
-                self.on_start_response,
-                signal_name="Response",
-                dbus_interface="org.freedesktop.portal.Request",
-                path=req_path,
-            )
-        except Exception as e:
-            print("[Portal] Error calling Start:", e)
-            if self.pending_callback:
-                self.pending_callback(False)
+        self._request(
+            self.remote_desktop.Start, (self.session_handle, "", options),
+            "_req_path_start", self.on_start_response,
+        )
 
     def on_start_response(self, response_code, results):
         if hasattr(self, "_req_path_start") and self._req_path_start:
@@ -458,8 +464,6 @@ class PortalRemoteDesktop:
                     f"[Portal] Failed to start session. Response code: {response_code}"
                 )
                 self.close()
-                if self.pending_callback:
-                    self.pending_callback(False)
                 return
 
             streams = results.get("streams", [])
@@ -468,8 +472,6 @@ class PortalRemoteDesktop:
                     "[Portal] No streams returned. Input coordinates may not map correctly."
                 )
                 self.close()  # Release the portal session handle before signalling failure
-                if self.pending_callback:
-                    self.pending_callback(False)
                 return
 
             first_stream = streams[0]
@@ -496,16 +498,14 @@ class PortalRemoteDesktop:
             )
         except Exception as e:
             print("[Portal] Error in start response:", e)
-            if self.pending_callback:
-                self.pending_callback(False)
+            self.close()
         else:
             print(
                 f"[Portal] Session started successfully! Stream ID: {self.stream_id}, Resolution: {self.width}x{self.height}, Scale Factor: {self.scale_factor}"
             )
-            if self.pending_callback:
-                self.pending_callback(True)
+            self._finish_negotiation(True)
 
-    def close(self):
+    def close(self, wait=False):
         # Clean up any pending request signal receivers to avoid leaks
         for attr, receiver, sig_name, interface in [
             ("_req_path_create", self.on_create_session_response, "Response", "org.freedesktop.portal.Request"),
@@ -535,11 +535,18 @@ class PortalRemoteDesktop:
                 session_iface = dbus.Interface(
                     session_obj, "org.freedesktop.portal.Session"
                 )
-                session_iface.Close()
+                if wait:
+                    session_iface.Close(timeout=1.0)
+                else:
+                    session_iface.Close(
+                        reply_handler=lambda: None,
+                        error_handler=lambda exc: print(f"[Portal] Error closing portal session: {exc}"),
+                    )
             except Exception as e:
                 print("[Portal] Error closing portal session:", e)
             self.session_handle = None
-            self.stream_id = None
+        self.stream_id = None
+        self._finish_negotiation(False)
 
     def _evaluate_bezier_interpolated_path(
         self, start_x, start_y, end_x, end_y, steps=30
@@ -1094,6 +1101,21 @@ class PortalRemoteDesktop:
             return False
 
 
+@dataclass
+class SessionRequest:
+    token: str
+    pid: str
+    sender: str
+    app_name: str
+    identity: Union[str, Tuple[str, str]]
+    client_token: str
+    callbacks: List[Callable]
+    expected_owner_token: str
+    replaces_app: str
+    replaces_pid: str
+    auth_proc: Optional[subprocess.Popen] = None
+
+
 class PlasmallmDriverService(dbus.service.Object):
     def __init__(self, portal_controller):
         self.portal = portal_controller
@@ -1103,9 +1125,18 @@ class PlasmallmDriverService(dbus.service.Object):
         self.owner_pid = ""
         self._temp_windows_data = None
         self.owner_name = ""
-        self.auth_proc = None
+        self.owner_app_name = ""
+        self.session_started_at = 0
         self.indicator_proc = None
-        self.last_request_time = 0
+        self._owner_request = None
+        self._challenger = None
+        self._pending_start_callbacks: List[Callable] = []
+        self._start_replies = deque()
+        self._start_reply_source = None
+        self._caller_cache = {}
+        self._cooldowns = CooldownTracker()
+        self._auth_threads = []
+        self._reap_threads = []
         self.loop = None
         self.whitelist = set()
         self.operating_context_uuid = None
@@ -1114,7 +1145,7 @@ class PlasmallmDriverService(dbus.service.Object):
 
         self.command_queue = queue.Queue()
         self.command_lock = threading.Lock()
-        self.session_lock = threading.Lock()
+        self.session_lock = threading.RLock()
         self.worker_thread = threading.Thread(target=self._command_worker, daemon=True)
         self.worker_thread.start()
 
@@ -1149,12 +1180,16 @@ class PlasmallmDriverService(dbus.service.Object):
             sys.exit(1)
 
     def on_name_owner_changed(self, name, old_owner, new_owner):
-        if self.session_active or self.session_pending:
-            if name == self.owner_name and not new_owner:
-                print(
-                    f"[Daemon] Client {name} disconnected from D-Bus. Stopping session."
-                )
-                GLib.idle_add(self.stop_session_impl)
+        if new_owner:
+            return
+        self._caller_cache.pop(name, None)
+        with self.session_lock:
+            owner_left = name == self.owner_name
+            challenger_left = self._challenger and name == self._challenger.sender
+        if challenger_left:
+            self._terminate_process(self._cancel_challenger("stopped"))
+        if owner_left:
+            self.stop_session_impl(reason="client_disconnected")
 
     def set_loop(self, loop):
         self.loop = loop
@@ -1162,6 +1197,14 @@ class PlasmallmDriverService(dbus.service.Object):
     @dbus.service.signal("com.joshuaroman.plasmallm.DesktopDriver", signature="b")
     def SessionStatusChanged(self, active):
         print(f"[D-Bus Signal] SessionStatusChanged emitted: {active}")
+
+    @dbus.service.signal("com.joshuaroman.plasmallm.DesktopDriver", signature="bs")
+    def SessionStatusChangedEx(self, active, reason):
+        print(f"[D-Bus Signal] SessionStatusChangedEx emitted: {active}, {reason}")
+
+    def _emit_session_status(self, active, reason):
+        self.SessionStatusChanged(active)
+        self.SessionStatusChangedEx(active, reason)
 
     @dbus.service.method(
         "com.joshuaroman.plasmallm.DesktopDriver", in_signature="s", out_signature=""
@@ -1181,42 +1224,39 @@ class PlasmallmDriverService(dbus.service.Object):
         return True
 
     def get_caller_info(self, sender):
-        if not sender:
-            return "Unknown App", ""
+        if sender in self._caller_cache:
+            return self._caller_cache[sender]
         try:
-            bus = self.session_bus
-            dbus_obj = bus.get_object("org.freedesktop.DBus", "/org/freedesktop/DBus")
-            dbus_iface = dbus.Interface(dbus_obj, "org.freedesktop.DBus")
-            pid = int(dbus_iface.GetConnectionUnixProcessID(sender))
+            bus_obj = self.session_bus.get_object("org.freedesktop.DBus", "/org/freedesktop/DBus")
+            iface = dbus.Interface(bus_obj, "org.freedesktop.DBus")
+            pid = str(int(iface.GetConnectionCredentials(sender)["ProcessID"]))
+        except Exception as exc:
+            print(f"[Daemon] Could not resolve caller credentials: {exc}")
+            return "", "", "", "Unknown App", False
 
-            cmdline_path = f"/proc/{pid}/cmdline"
-            if os.path.exists(cmdline_path):
-                with open(cmdline_path, "rb") as f:
-                    content = f.read()
-                parts = [
-                    p.decode("utf-8", errors="ignore")
-                    for p in content.split(b"\x00")
-                    if p
-                ]
-                if parts:
-                    binary = os.path.basename(parts[0])
-                    if (binary.startswith("python") or binary == "python3") and len(
-                        parts
-                    ) > 1:
-                        # Skip interpreter options (like -u, -m, etc.) to find the actual script/module name
-                        script_name = None
-                        for part in parts[1:]:
-                            if not part.startswith("-"):
-                                script_name = os.path.basename(part)
-                                break
-                        if script_name:
-                            return script_name, str(pid)
-                        return binary, str(pid)
-                    return binary, str(pid)
-            return f"PID {pid}", str(pid)
-        except Exception as e:
-            print(f"[Daemon] Error getting caller info: {e}")
-            return "Unknown App", ""
+        proc_dir = f"/proc/{pid}"
+        exe_path = ""
+        exe_deleted = False
+        parts = []
+        cwd = ""
+        try:
+            exe_path = os.readlink(f"{proc_dir}/exe")
+            exe_deleted = exe_path.endswith(" (deleted)")
+            if exe_deleted:
+                exe_path = exe_path[:-len(" (deleted)")]
+        except OSError:
+            pass
+        try:
+            with open(f"{proc_dir}/cmdline", "rb") as cmdline:
+                parts = [os.fsdecode(arg) for arg in cmdline.read().rstrip(b"\0").split(b"\0")]
+            cwd = os.readlink(f"{proc_dir}/cwd")
+        except OSError:
+            pass
+        script_path = parse_interpreter_script(exe_path, parts, cwd)
+        app_name = os.path.basename(script_path or exe_path or (parts[0] if parts else ""))
+        info = (pid, exe_path, script_path, app_name or f"PID {pid}", exe_deleted)
+        self._caller_cache[sender] = info
+        return info
 
     @dbus.service.method(
         "com.joshuaroman.plasmallm.DesktopDriver", in_signature="", out_signature="b"
@@ -1227,292 +1267,334 @@ class PlasmallmDriverService(dbus.service.Object):
         return active
 
     @dbus.service.method(
+        "com.joshuaroman.plasmallm.DesktopDriver", in_signature="", out_signature="bsits"
+    )
+    def GetSessionInfo(self):
+        with self.session_lock:
+            return (
+                self.session_active, self.owner_app_name, int(self.owner_pid or 0),
+                self.session_started_at, self._token_id(self.token),
+            )
+
+    @staticmethod
+    def _token_id(token):
+        return hashlib.sha256(token.encode()).hexdigest()[:12] if token else ""
+
+    def _busy_detail(self):
+        return {
+            "owner_name": self.owner_app_name,
+            "owner_pid": int(self.owner_pid or 0),
+            "started": self.session_started_at,
+            "pending": self.session_pending,
+        }
+
+    def _resolve_start_callbacks(self, callbacks, ok, token, reason, detail=None):
+        with self.session_lock:
+            if not callbacks:
+                return
+            if ok:
+                detail = {"token_id": self._token_id(token)}
+            args = (ok, token, reason, json.dumps(detail or {}))
+            self._start_replies.extend((callback, args) for callback in callbacks)
+            callbacks.clear()
+            if self._start_reply_source is None:
+                self._start_reply_source = GLib.idle_add(self._send_start_replies)
+
+    def _send_start_replies(self):
+        self._start_reply_source = None
+        while self._start_replies:
+            callback, args = self._start_replies.popleft()
+            try:
+                callback(*args)
+            except Exception as exc:
+                print(f"[Daemon] Could not reply to session request: {exc}")
+        return False
+
+    @dbus.service.method(
         "com.joshuaroman.plasmallm.DesktopDriver",
-        in_signature="s",
-        out_signature="bs",
-        sender_keyword="sender",
+        in_signature="s", out_signature="bs", sender_keyword="sender",
         async_callbacks=("callback", "errback"),
     )
     def StartSession(self, client_token, sender=None, callback=None, errback=None):
-        print(f"[D-Bus Method] StartSession called (sender: {sender})")
-        if time.time() - self.last_request_time < 5.0:
-            print("[Daemon] Rate limiting active. Connection request denied.")
-            callback(False, "")
+        def legacy_cb(ok, token, reason, detail):
+            callback(ok, token)
+
+        self._start_session_impl(client_token, False, sender, legacy_cb)
+
+    @dbus.service.method(
+        "com.joshuaroman.plasmallm.DesktopDriver",
+        in_signature="sb", out_signature="bsss", sender_keyword="sender",
+        async_callbacks=("callback", "errback"),
+    )
+    def StartSessionEx(self, client_token, force, sender=None, callback=None, errback=None):
+        self._start_session_impl(client_token, force, sender, callback)
+
+    def _start_session_impl(self, client_token, force, sender, callback):
+        callbacks = [callback]
+        pid, exe_path, script_path, app_name, _ = self.get_caller_info(sender)
+        if not pid:
+            self._resolve_start_callbacks(callbacks, False, "", "denied")
             return
-
-        self.last_request_time = time.time()
-
-        app_name, pid = self.get_caller_info(sender)
-        print(
-            f'[Daemon] Connection request from application: "{app_name}" (PID: {pid})'
-        )
+        identity = (exe_path, script_path) if exe_path else f"pid:{pid}"
 
         with self.session_lock:
-            if self.session_active or self.session_pending:
-                if pid and pid == self.owner_pid:
-                    print(
-                        "[Daemon] Session active or pending from same client PID. Returning existing token."
-                    )
-                    callback(True, self.token)
-                    return
+            if self.owner_pid == pid:
+                if self.session_pending:
+                    self._pending_start_callbacks.append(callback)
                 else:
-                    print(
-                        f"[Daemon] Active or pending session exists with different PID ({self.owner_pid}). Terminating previous session to allow new connection."
-                    )
-                    old_auth_proc = self.auth_proc
-                    self.auth_proc = None
-                    old_indicator_proc = self.indicator_proc
-                    self.indicator_proc = None
-                    
-                    self.session_active = False
-                    self.session_pending = False
-                    self.token = ""
-                    self.owner_pid = ""
-                    self.owner_name = ""
-                    
-                    if old_auth_proc:
-                        try:
-                            old_auth_proc.terminate()
-                            old_auth_proc.wait(timeout=1.0)
-                        except Exception:
-                            try:
-                                old_auth_proc.kill()
-                            except Exception:
-                                pass
-                    if old_indicator_proc:
-                        try:
-                            old_indicator_proc.terminate()
-                            old_indicator_proc.wait(timeout=1.0)
-                        except Exception:
-                            try:
-                                old_indicator_proc.kill()
-                            except Exception:
-                                pass
-                    self.SessionStatusChanged(False)
-
-            self.token = str(uuid.uuid4())
-            self.session_pending = True
-            self.session_active = False
-            self.owner_pid = pid
-            self.owner_name = sender or ""
-            sess_token = self.token
-
-        def run_auth_and_negotiate():
-            is_whitelisted = False
-            if client_token and client_token in self.whitelist:
-                print(f"[Daemon] Client token '{client_token}' is whitelisted. Bypassing auth dialog.")
-                is_whitelisted = True
-
-            if not is_whitelisted:
-                auth_script = os.path.join(
-                    os.path.dirname(os.path.abspath(__file__)), "plasmallm-auth-dialog.py"
+                    self._resolve_start_callbacks(callbacks, True, self.token, "granted")
+                return
+            if self._challenger and self._challenger.pid == pid:
+                self._challenger.callbacks.append(callback)
+                return
+            retry_after = self._cooldowns.retry_after(identity)
+            if retry_after > 0:
+                self._resolve_start_callbacks(
+                    callbacks, False, "", "rate_limited", {"retry_after_s": retry_after}
                 )
-                cmd = [sys.executable, auth_script]
-
-                env = os.environ.copy()
-                env["PLASMALLM_APP_NAME"] = app_name
-                if pid:
-                    env["PLASMALLM_PID"] = pid
-
-                try:
-                    proc = subprocess.Popen(cmd, env=env)
-                    with self.session_lock:
-                        if self.token != sess_token:
-                            try:
-                                proc.terminate()
-                            except Exception:
-                                pass
-                            GLib.idle_add(callback, False, "")
-                            return
-                        self.auth_proc = proc
-                        
-                    res_code = proc.wait(timeout=60.0)
-                    
-                    with self.session_lock:
-                        if self.auth_proc == proc:
-                            self.auth_proc = None
-                        if self.token != sess_token:
-                            GLib.idle_add(callback, False, "")
-                            return
-                            
-                    if res_code != 0:
-                        if res_code == 2:
-                            print(
-                                "[Daemon] Error: Consent dialog failed because PySide6/PyQt6 is not installed on the system."
-                            )
-                        else:
-                            print("[Daemon] User rejected connection request.")
-                        self.last_request_time = time.time()
-                        with self.session_lock:
-                            self.session_pending = False
-                            self.session_active = False
-                        GLib.idle_add(self.SessionStatusChanged, False)
-                        GLib.idle_add(callback, False, "")
-                        return
-                    
-                    if client_token:
-                        print(f"[Daemon] Adding client token '{client_token}' to in-memory whitelist.")
-                        self.whitelist.add(client_token)
-
-                except subprocess.TimeoutExpired:
-                    with self.session_lock:
-                        if self.token != sess_token:
-                            GLib.idle_add(callback, False, "")
-                            return
-                        proc_to_kill = self.auth_proc
-                        if self.auth_proc == proc:
-                            self.auth_proc = None
-                    print("[Daemon] Authorization dialog timed out.")
-                    if proc_to_kill:
-                        try:
-                            proc_to_kill.terminate()
-                            proc_to_kill.wait(timeout=1.0)
-                        except Exception:
-                            try:
-                                proc_to_kill.kill()
-                            except Exception:
-                                pass
-                    self.last_request_time = time.time()
-                    with self.session_lock:
-                        self.session_pending = False
-                        self.session_active = False
-                    GLib.idle_add(self.SessionStatusChanged, False)
-                    GLib.idle_add(callback, False, "")
-                    return
-                except Exception as e:
-                    with self.session_lock:
-                        if self.token != sess_token:
-                            GLib.idle_add(callback, False, "")
-                            return
-                        if self.auth_proc == proc:
-                            self.auth_proc = None
-                    print(f"[Daemon] Failed to execute auth dialog: {e}")
-                    self.last_request_time = time.time()
-                    with self.session_lock:
-                        self.session_pending = False
-                        self.session_active = False
-                    GLib.idle_add(self.SessionStatusChanged, False)
-                    GLib.idle_add(callback, False, "")
-                    return
-
-            with self.session_lock:
-                if self.token != sess_token:
-                    GLib.idle_add(callback, False, "")
-                    return
-            
-            if is_whitelisted:
-                print("[Daemon] Autologin bypass active. Negotiating Wayland portal...")
+                return
+            if self.token and (not force or self._challenger is not None):
+                self._resolve_start_callbacks(callbacks, False, "", "busy", self._busy_detail())
+                return
+            request = SessionRequest(
+                token=str(uuid.uuid4()), pid=pid, sender=sender, app_name=app_name,
+                identity=identity, client_token=client_token, callbacks=callbacks,
+                expected_owner_token=self.token, replaces_app=self.owner_app_name,
+                replaces_pid=self.owner_pid,
+            )
+            if self.token:
+                self._challenger = request
             else:
-                print("[Daemon] Authorization approved by user. Negotiating Wayland portal...")
+                self._set_session_owner(request)
 
-            def start_portal_on_main():
-                with self.session_lock:
-                    if self.token != sess_token:
-                        GLib.idle_add(callback, False, "")
-                        return
-                if self.portal.session_handle and self.portal.stream_id:
-                    on_portal_ready(True)
-                else:
-                    self.portal.start(on_portal_ready)
+        if client_token and client_token in self.whitelist:
+            self._on_auth_result(request, None)
+        else:
+            try:
+                self._auth_threads = [t for t in self._auth_threads if t.is_alive()]
+                thread = threading.Thread(target=self.run_auth_and_negotiate, args=(request,), daemon=True)
+                thread.start()
+                self._auth_threads.append(thread)
+            except RuntimeError as exc:
+                print(f"[Daemon] Could not start consent thread: {exc}")
+                self._on_auth_result(request, "denied")
 
-            GLib.idle_add(start_portal_on_main)
+    def _set_session_owner(self, request):
+        self.token = request.token
+        self.owner_pid = request.pid
+        self.owner_name = request.sender
+        self.owner_app_name = request.app_name
+        self.session_started_at = 0
+        self.session_active = False
+        self.session_pending = True
+        self._owner_request = request
+        self._pending_start_callbacks = request.callbacks
+
+    def run_auth_and_negotiate(self, request):
+        env = os.environ.copy()
+        env["PLASMALLM_APP_NAME"] = request.app_name
+        env["PLASMALLM_PID"] = request.pid
+        if request.expected_owner_token:
+            env["PLASMALLM_REPLACES_APP"] = request.replaces_app
+            env["PLASMALLM_REPLACES_PID"] = request.replaces_pid
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "plasmallm-auth-dialog.py")
+
+        proc = None
+        reason = None
+        try:
+            proc = subprocess.Popen([sys.executable, script], env=env)
+            with self.session_lock:
+                current = request is self._owner_request or request is self._challenger
+                if current:
+                    request.auth_proc = proc
+            if not current:
+                self._terminate_process(proc, wait=True)
+                return
+            if proc.wait(timeout=60.0) != 0:
+                reason = "denied"
+        except subprocess.TimeoutExpired:
+            reason = "timeout"
+            self._terminate_process(proc, wait=True)
+        except Exception as exc:
+            print(f"[Daemon] Consent dialog failed: {exc}")
+            reason = "denied"
+            self._terminate_process(proc, wait=True)
+        finally:
+            with self.session_lock:
+                if request.auth_proc is proc:
+                    request.auth_proc = None
+        GLib.idle_add(self._on_auth_result, request, reason)
+
+    def _on_auth_result(self, request, reason):
+        old_procs = ()
+        took_over = False
+        with self.session_lock:
+            if request is self._challenger:
+                if reason:
+                    self._cancel_challenger(reason)
+                    return
+                self._challenger = None
+                if self.token not in ("", request.expected_owner_token):
+                    self._resolve_start_callbacks(
+                        request.callbacks, False, "", "busy", self._busy_detail()
+                    )
+                    return
+                if self.token:
+                    took_over = True
+                    old_procs = self._clear_session_owner("superseded")
+                self._set_session_owner(request)
+            elif request is not self._owner_request:
+                return
+
+        if reason:
+            self.stop_session_impl(reason=reason)
+            return
+        for proc in old_procs:
+            self._terminate_process(proc)
+        if took_over:
+            self._emit_session_status(False, "superseded")
+        if request.client_token:
+            self.whitelist.add(request.client_token)
+        self.start_portal_on_main(request)
+
+    def start_portal_on_main(self, request):
+        sess_token = request.token
 
         def on_portal_ready(ok):
             with self.session_lock:
                 if self.token != sess_token:
-                    GLib.idle_add(callback, False, "")
                     return
-                if not ok:
-                    print("[Daemon] Portal session negotiation failed.")
-                    self.last_request_time = time.time()
+                if ok:
+                    self.session_active = True
                     self.session_pending = False
-                    self.session_active = False
-                    self.SessionStatusChanged(False)
-                    GLib.idle_add(callback, False, "")
-                    return
-
-                print("[Daemon] Portal session negotiation succeeded.")
-
-                self.session_active = True
-                self.session_pending = False
-                self.SessionStatusChanged(True)
+                    self.session_started_at = int(time.time())
+                    self._resolve_start_callbacks(
+                        self._pending_start_callbacks, True, sess_token, "granted"
+                    )
+            if not ok:
+                self.stop_session_impl(reason="portal_failed")
+                return
 
             indicator_script = os.path.join(
                 os.path.dirname(os.path.abspath(__file__)), "plasmallm-indicator.py"
             )
             env = os.environ.copy()
-            env["PLASMALLM_APP_NAME"] = app_name
+            env["PLASMALLM_APP_NAME"] = request.app_name
             try:
-                proc = subprocess.Popen(
-                    [sys.executable, indicator_script], env=env
-                )
-                with self.session_lock:
-                    if self.token != sess_token:
-                        try:
-                            proc.terminate()
-                        except Exception:
-                            pass
-                    else:
-                        self.indicator_proc = proc
-                        print("[Daemon] Status indicator overlay spawned.")
-            except Exception as e:
-                print(f"[Daemon] Failed to spawn indicator: {e}")
+                self.indicator_proc = subprocess.Popen([sys.executable, indicator_script], env=env)
+            except OSError as exc:
+                print(f"[Daemon] Failed to spawn indicator: {exc}")
+            self._emit_session_status(True, "started")
 
-            GLib.idle_add(callback, True, self.token)
-
-        auth_thread = threading.Thread(target=run_auth_and_negotiate, daemon=True)
-        auth_thread.start()
+        if self.portal.negotiating:
+            self.portal.pending_callback = on_portal_ready
+        elif self.portal.session_handle and self.portal.stream_id is not None:
+            on_portal_ready(True)
+        else:
+            self.portal.start(on_portal_ready)
 
     @dbus.service.method(
-        "com.joshuaroman.plasmallm.DesktopDriver", in_signature="", out_signature="b"
+        "com.joshuaroman.plasmallm.DesktopDriver", in_signature="", out_signature="b",
+        sender_keyword="sender",
     )
-    def StopSession(self):
-        print("[D-Bus Method] StopSession called")
+    def StopSession(self, sender=None):
+        pid, *_ = self.get_caller_info(sender)
+        with self.session_lock:
+            challenger = self._challenger
+            owns_session = pid and (
+                pid == self.owner_pid
+                or (self.indicator_proc and pid == str(self.indicator_proc.pid))
+            )
+            session_exists = bool(self.token)
+
+        if challenger and pid == challenger.pid:
+            proc = self._cancel_challenger("stopped")
+            self._terminate_process(proc)
+            return True
+        if not session_exists:
+            return True
+        if not owns_session:
+            # Prevent accidental cross-client stops. Terminate still exits the daemon.
+            print(f"[Daemon] Refusing StopSession from non-owner PID {pid}")
+            return False
         self.stop_session_impl()
         return True
 
-    def stop_session_impl(self, close_portal=False):
-        print("[Daemon] Stopping active session...")
+    def _clear_session_owner(self, reason):
+        request = self._owner_request
+        if request and reason in ("denied", "timeout", "superseded"):
+            self._cooldowns.record(request.identity)
+        reply_reason = reason if reason in ("denied", "timeout", "superseded", "portal_failed") else "stopped"
+        self._resolve_start_callbacks(self._pending_start_callbacks, False, "", reply_reason)
+        procs = (request.auth_proc if request else None, self.indicator_proc)
+        self._owner_request = None
+        self.indicator_proc = None
+        self.session_active = False
+        self.session_pending = False
+        self.session_started_at = 0
+        self.token = ""
+        self.owner_pid = ""
+        self.owner_name = ""
+        self.owner_app_name = ""
+        return procs
+
+    def _cancel_challenger(self, reason):
         with self.session_lock:
-            was_active = self.session_active or self.session_pending
-            self.session_active = False
-            self.session_pending = False
-            
-            auth_proc = self.auth_proc
-            self.auth_proc = None
-            
-            indicator_proc = self.indicator_proc
-            self.indicator_proc = None
+            request = self._challenger
+            if request is None:
+                return None
+            self._challenger = None
+            if reason in ("denied", "timeout"):
+                self._cooldowns.record(request.identity)
+            self._resolve_start_callbacks(request.callbacks, False, "", reason)
+            return request.auth_proc
 
-            self.token = ""
-            self.owner_pid = ""
-            self.owner_name = ""
+    def _terminate_process(self, proc, wait=False):
+        if proc is None:
+            return
 
-        if auth_proc:
+        def reap():
             try:
-                auth_proc.terminate()
-                auth_proc.wait(timeout=1.0)
-            except Exception:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
                 try:
-                    auth_proc.kill()
-                except Exception:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except (OSError, subprocess.TimeoutExpired):
                     pass
 
-        if indicator_proc:
-            try:
-                indicator_proc.terminate()
-                indicator_proc.wait(timeout=1.0)
-            except Exception:
-                try:
-                    indicator_proc.kill()
-                except Exception:
-                    pass
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        if wait:
+            reap()
+        else:
+            self._reap_threads = [t for t in self._reap_threads if t.is_alive()]
+            thread = threading.Thread(target=reap, daemon=True)
+            thread.start()
+            self._reap_threads.append(thread)
 
+    def stop_session_impl(self, close_portal=False, reason="stopped"):
+        with self.session_lock:
+            had_owner = bool(self.token)
+            procs = self._clear_session_owner(reason)
+            if close_portal:
+                procs += (self._cancel_challenger("stopped"),)
+
+        for proc in procs:
+            self._terminate_process(proc, wait=close_portal)
         if close_portal:
-            self.portal.close()
-        print("[Daemon] Session stopped cleanly.")
-        if was_active:
-            self.SessionStatusChanged(False)
+            self.portal.close(wait=True)
+            for thread in self._auth_threads + self._reap_threads:
+                thread.join()
+            if self._start_reply_source is not None:
+                GLib.source_remove(self._start_reply_source)
+                self._send_start_replies()
+        if had_owner:
+            self._emit_session_status(False, reason)
+        if close_portal:
+            self.session_bus.flush()
 
     def _get_active_window_geometry(self) -> Optional[Tuple[float, float, float, float]]:
         import os
@@ -3428,21 +3510,10 @@ class PlasmallmDriverService(dbus.service.Object):
                 if task is None:
                     break
                 token, payload_json, callback, pid = task
-                if self.session_pending and token == self.token:
-                    print(
-                        "[D-Bus Method] ExecuteCommand: Session pending authorization, waiting in helper thread..."
-                    )
-                    for _ in range(600):
-                        if self.session_active or not self.session_pending:
-                            break
-                        time.sleep(0.1)
-
-                if (
-                    not self.session_active
-                    or token != self.token
-                    or not pid
-                    or pid != self.owner_pid
-                ):
+                # A pending token is private until all start callbacks are granted.
+                with self.session_lock:
+                    authorized = self.session_active and token == self.token and pid and pid == self.owner_pid
+                if not authorized:
                     print(
                         "[D-Bus Method] ExecuteCommand failed: Not authenticated or session inactive"
                     )
@@ -3494,7 +3565,7 @@ class PlasmallmDriverService(dbus.service.Object):
     )
     def ExecuteCommand(self, token, payload_json, callback, errback, sender=None):
         print(f"[D-Bus Method] ExecuteCommand called (sender: {sender})")
-        _, pid = self.get_caller_info(sender)
+        pid, *_ = self.get_caller_info(sender)
         self.command_queue.put((token, payload_json, callback, pid))
 
 
@@ -3629,8 +3700,7 @@ def main():
     # Ensure the portal session is cleanly closed when systemd sends SIGTERM
     def handle_sigterm(signum, frame):
         print("[Daemon] Received SIGTERM. Shutting down cleanly...")
-        service.stop_session_impl(close_portal=True)
-        loop.quit()
+        GLib.idle_add(loop.quit)
 
     signal.signal(signal.SIGTERM, handle_sigterm)
 
@@ -3639,7 +3709,7 @@ def main():
     except KeyboardInterrupt:
         print("[Daemon] Exiting...")
     finally:
-        service.stop_session_impl(close_portal=True)
+        service.stop_session_impl(close_portal=True, reason="daemon_shutdown")
 
 
 if __name__ == "__main__":
