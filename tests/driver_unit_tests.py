@@ -336,10 +336,11 @@ class FakeStateSet:
 
 class FakeAccessible:
     def __init__(self, name="", role="frame", pid=0, rect=(0, 0, 10, 10), children=(),
-                 showing=True, pid_raises=False, walkable=True):
+                 showing=True, pid_raises=False, walkable=True, window_rect=None):
         self.name, self.role, self.pid, self.rect = name, role, pid, rect
         self.children = list(children)
         self.showing, self.pid_raises, self.walkable = showing, pid_raises, walkable
+        self.window_rect = window_rect  # None: WINDOW extents unavailable
         self.visited = 0
 
     def get_name(self):
@@ -358,6 +359,11 @@ class FakeAccessible:
         return FakeStateSet(self.showing)
 
     def get_extents(self, coord):
+        if coord == "WINDOW":
+            if self.window_rect is None:
+                raise RuntimeError("no WINDOW extents")
+            x, y, w, h = self.window_rect
+            return types.SimpleNamespace(x=x, y=y, width=w, height=h)
         x, y, w, h = self.rect
         return types.SimpleNamespace(x=x, y=y, width=w, height=h)
 
@@ -374,7 +380,7 @@ def fake_atspi(*apps):
     desktop = FakeAccessible("main", role="desktop", children=apps)
     return types.SimpleNamespace(
         StateType=types.SimpleNamespace(SHOWING="SHOWING", FOCUSED="FOCUSED"),
-        CoordType=types.SimpleNamespace(SCREEN="SCREEN"),
+        CoordType=types.SimpleNamespace(SCREEN="SCREEN", WINDOW="WINDOW"),
         get_desktop_count=lambda: 1,
         get_desktop=lambda i: desktop,
     )
@@ -499,6 +505,56 @@ class A11yHelperTreeTests(unittest.TestCase):
             {"pid": 6, "title": "Qt window", "x": 100, "y": 200, "width": 500, "height": 500}]})
         by_name = {e["name"]: (e["x"], e["y"]) for e in res["elements"]}
         self.assertEqual(by_name, {"r": (110, 220), "g": (110, 220)})
+
+    def test_qt6_window_relative_children_use_window_extents_and_client_origin(self):
+        # Observed live: frame SCREEN (0,1080), child SCREEN window-relative.
+        child = button("Keyboard", (0, 149, 249, 34))
+        child.window_rect = (0, 149, 249, 34)
+        qt = app_with("Qt", 6, child)
+        qt.children[0].rect = (0, 1080, 1920, 1019)
+        qt.children[0].window_rect = (0, 0, 1920, 1019)
+        qt.children[0].name = "Quick Settings"
+        win = {"pid": 6, "title": "Quick Settings - System Settings", "x": 0, "y": 1112,
+               "width": 1920, "height": 1048, "client_x": 0, "client_y": 1141}
+        clip = {"x": 0, "y": 1112, "width": 1920, "height": 1048}
+        res = a11y._query_tree(fake_atspi(qt), {"windows": [win], "clip_rect": clip})
+        self.assertEqual(self.names(res), ["Keyboard"])
+        self.assertEqual((res["elements"][0]["x"], res["elements"][0]["y"]), (0, 1141 + 149))
+        self.assertEqual(res["dropped_outside_clip"], 0)
+        # Without clientGeometry the origin is derived: frame y + (frame h - WINDOW h).
+        no_client = {k: v for k, v in win.items() if not k.startswith("client_")}
+        res = a11y._query_tree(fake_atspi(qt), {"windows": [no_client], "clip_rect": clip})
+        self.assertEqual(res["elements"][0]["y"], 1141 + 149)
+
+    def test_window_extents_failure_uses_screen_relative_to_frame(self):
+        # WINDOW raises and SCREEN is global (frame origin 0,1080): the element
+        # sits at the frame's top-left, so it lands at the client origin.
+        child = button("g", (0, 1080, 40, 20))  # no window_rect: WINDOW raises
+        qt = app_with("Qt", 6, child)
+        qt.children[0].rect = (0, 1080, 1920, 1000)
+        qt.children[0].window_rect = (0, 0, 1920, 1000)
+        win = {"pid": 6, "title": "Qt window", "x": 0, "y": 1112, "width": 1920, "height": 1048,
+               "client_x": 0, "client_y": 1141}
+        res = a11y._query_tree(fake_atspi(qt), {"windows": [win]})
+        self.assertEqual(res["elements"][0]["y"], 1141)
+
+    def test_qt_mixed_readings_in_one_window(self):
+        # Observed live in System Settings: a QML item whose SCREEN extents are
+        # window-relative and whose WINDOW extents are shifted by the frame's
+        # SCREEN origin, next to an item with correct WINDOW extents.
+        qml = button("Quick Settings", (271, 42, 1649, 929))
+        qml.window_rect = (271, -1038, 1649, 929)
+        widget = button("Apply", (1830, 2057, 80, 30))
+        widget.window_rect = (1830, 977, 80, 30)
+        qt = app_with("Qt", 6, qml, widget)
+        qt.children[0].rect = (0, 1080, 1920, 1019)
+        qt.children[0].window_rect = (0, 0, 1920, 1019)
+        win = {"pid": 6, "title": "Qt window", "x": 0, "y": 1112, "width": 1920, "height": 1048,
+               "client_x": 0, "client_y": 1141}
+        clip = {"x": 0, "y": 1112, "width": 1920, "height": 1048}
+        res = a11y._query_tree(fake_atspi(qt), {"windows": [win], "clip_rect": clip})
+        got = {e["name"]: (e["x"], e["y"]) for e in res["elements"]}
+        self.assertEqual(got, {"Quick Settings": (271, 1141 + 42), "Apply": (1830, 1141 + 977)})
 
     def test_shifted_qt_frame_is_snapped_to_kwin_but_ambiguous_one_is_not(self):
         qt = app_with("Qt", 6, button("g", (0, 1080, 40, 20)))

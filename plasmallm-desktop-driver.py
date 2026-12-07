@@ -2330,8 +2330,16 @@ class PlasmallmDriverService(dbus.service.Object):
             } catch (e) {}
             var pid = -1;
             try { pid = Number(w.pid); } catch (e) {}
+            var client = null;
+            try {
+                var cg = w.clientGeometry;
+                if (cg && isFinite(cg.x) && isFinite(cg.y) && isFinite(cg.width) && isFinite(cg.height)) {
+                    client = {x: cg.x, y: cg.y, width: cg.width, height: cg.height};
+                }
+            } catch (e) {}
             res.push({
                 title: text(w, "caption"),
+                client: client,
                 x: w.x,
                 y: w.y,
                 width: w.width,
@@ -2396,6 +2404,16 @@ class PlasmallmDriverService(dbus.service.Object):
                     "resource_name": window_data.get("resourceName", ""),
                     "geometry": {"x": wx, "y": wy, "width": ww, "height": wh},
                 }
+                # Client-area rectangle (frame minus decorations); internal only,
+                # used to place window-relative AT-SPI extents.  Optional.
+                client = window_data.get("client")
+                if isinstance(client, dict):
+                    try:
+                        cvals = {k: float(client[k]) for k in ("x", "y", "width", "height")}
+                        if all(math.isfinite(v) for v in cvals.values()):
+                            entry["client_geometry"] = cvals
+                    except (KeyError, TypeError, ValueError):
+                        pass
                 all_list.append(entry)
                 if not is_normal:
                     continue
@@ -2413,6 +2431,7 @@ class PlasmallmDriverService(dbus.service.Object):
                 center_ny = max(0, min(1000, int(((wy + wh / 2.0) / screen_h) * 1000.0)))
 
                 normal_entry = dict(entry)
+                normal_entry.pop("client_geometry", None)  # internal, not model-facing
                 normal_entry["uuid"] = self.window_uuid_map[uuid_val]
                 normal_entry["normalized_bounds"] = {
                     "left_nx": left_nx,
@@ -2587,6 +2606,8 @@ class PlasmallmDriverService(dbus.service.Object):
 
     ACCESSIBILITY_TREE_ROLES = [
         "push button",
+        "button",  # at-spi2-core 2.x names PUSH_BUTTON "button"
+        "list item",
         "text",
         "check box",
         "combo box",
@@ -2628,11 +2649,16 @@ class PlasmallmDriverService(dbus.service.Object):
                 if w["pid"] <= 0:
                     continue
                 g = w["geometry"]
-                window_hints.append({
+                hint = {
                     "pid": w["pid"],
                     "title": w["title"],
                     "x": g["x"], "y": g["y"], "width": g["width"], "height": g["height"],
-                })
+                }
+                cg = w.get("client_geometry")
+                if cg:
+                    hint.update(client_x=cg["x"], client_y=cg["y"],
+                                client_width=cg["width"], client_height=cg["height"])
+                window_hints.append(hint)
                 if w["minimized"] or not w["on_current_desktop"]:
                     continue
                 if (g["x"] < clip["x"] + clip["width"] and g["x"] + g["width"] > clip["x"]
@@ -2651,7 +2677,7 @@ class PlasmallmDriverService(dbus.service.Object):
                 "candidate_pids": candidate_pids,
                 "windows": window_hints,
                 "roles": self.ACCESSIBILITY_TREE_ROLES,
-                "max_depth": 6,
+                "max_depth": 16,
                 "max_children": 50,
             },
             A11Y_TREE_TIMEOUT,

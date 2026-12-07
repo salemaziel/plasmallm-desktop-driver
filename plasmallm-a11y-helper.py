@@ -44,6 +44,16 @@ frames at (0, 0)) or shifted (observed: a Qt frame 32 px off).  The daemon
 passes the KWin window rectangles in "windows"; _frame_offset shifts a frame's
 elements onto the KWin rectangle so every reported rectangle is in screen
 pixels.
+
+Descendants are unreliable too (observed: a Qt6 frame whose own SCREEN extents
+are global-ish while its children's SCREEN extents are window-relative).
+CoordType.WINDOW is relative to the top-level client area in every toolkit
+seen, so when a frame matches exactly one KWin window the helper reports
+client_origin + WINDOW extents.  The client origin is the window's KWin
+clientGeometry ("client_x"/"client_y"), or, if absent, frame x and frame y +
+(frame height - AT-SPI frame WINDOW height).  The SCREEN-plus-offset
+heuristics remain the fallback when there is no unique match or WINDOW
+extents fail.
 """
 
 import json
@@ -54,6 +64,8 @@ import time
 # Roles worth reporting to the model when no explicit list is requested.
 DEFAULT_ROLES = [
     "push button",
+    "button",  # at-spi2-core 2.x names PUSH_BUTTON "button"
+    "list item",
     "text",
     "check box",
     "combo box",
@@ -74,7 +86,7 @@ FOCUS_MAX_NODES = 2000
 
 # Hard ceilings.  A request may ask for less than the defaults but never more
 # than these, whatever the caller sends.
-HARD_MAX_DEPTH = 12
+HARD_MAX_DEPTH = 20
 HARD_MAX_CHILDREN = 100
 HARD_MAX_NODES = 5000
 HARD_MAX_ELEMENTS = 1000
@@ -384,38 +396,45 @@ def _select_apps(apps, request, skipped, shell_pids=frozenset()):
 
 
 def _frame_offset(frame, app_pid, windows, Atspi):
-    """((dx, dy), ambiguous): the shift to add to this frame's extents so they
-    are screen pixels, and whether the frame could not be tied to one window.
+    """((dx, dy), ambiguous, origin): the SCREEN-extents shift for this frame,
+    whether it could not be tied to one window, and the client origin.
+
+    origin is (x, y) when the frame matched exactly one KWin window and its
+    WINDOW extents are readable: elements are then placed at
+    origin + get_extents(WINDOW).  It is None otherwise, and the caller falls
+    back to SCREEN extents plus (dx, dy).
 
     A Wayland client does not know where its window sits on screen, so
     toolkits guess.  Observed on KDE Plasma 6 (see the Phase 3 report):
       * GTK3 and Electron frames often report their origin as (0, 0), i.e.
         window-relative;
       * Qt frames can report a global origin that is off by a fixed amount
-        (a panel strut), with the right width;
+        (a panel strut), with the right width, while their descendants are
+        window-relative;
       * some Electron windows are exactly right.
     KWin's window rectangle is the reference, but only a UNIQUE match may move
     a frame: the process has one window, or exactly one of its windows matches
-    the frame by title (or, failing that, by width).  Then shift the frame when
+    the frame by title (or, failing that, by width).  For the SCREEN fallback,
+    shift the frame when
       - it sits at (0, 0) and the KWin window does not, or
       - it has the same width as the matched window but a different origin.
     With several candidate windows and no unique match nothing is shifted and
     the caller reports the ambiguity.
     """
     if not windows:
-        return (0.0, 0.0), False
+        return (0.0, 0.0), False, None
     try:
         box = frame.get_extents(Atspi.CoordType.SCREEN)
         fx, fy, fw = float(box.x), float(box.y), float(box.width)
     except Exception:
-        return (0.0, 0.0), False
+        return (0.0, 0.0), False, None
     try:
         frame_name = (frame.get_name() or "").strip().lower()
     except Exception:
         frame_name = ""
     mine = [w for w in windows if _int(w.get("pid"), 0) == app_pid and _rect(w) is not None]
     if not mine:
-        return (0.0, 0.0), False
+        return (0.0, 0.0), False, None
 
     def title_matches(w):
         wt = str(w.get("title") or "").strip().lower()
@@ -427,16 +446,70 @@ def _frame_offset(frame, app_pid, windows, Atspi):
         if len(same_width) == 1:
             candidates = same_width
     if len(candidates) != 1:
-        return (0.0, 0.0), True
-    wx, wy, ww, _wh = _rect(candidates[0])
+        return (0.0, 0.0), True, None
+    win = candidates[0]
+    wx, wy, ww, wh = _rect(win)
+
+    origin = _client_origin(frame, win, fx, fy, wx, wy, wh, Atspi)
 
     at_origin = abs(fx) <= 1.0 and abs(fy) <= 1.0
     moved = abs(wx - fx) > 1.0 or abs(wy - fy) > 1.0
     if at_origin and moved:
-        return (wx, wy), False
+        return (wx, wy), False, origin
     if moved and abs(ww - fw) <= 2.0:
-        return (wx - fx, wy - fy), False
-    return (0.0, 0.0), False
+        return (wx - fx, wy - fy), False, origin
+    return (0.0, 0.0), False, origin
+
+
+def _client_origin(frame, win, fx, fy, wx, wy, wh, Atspi):
+    """(client_x, client_y, client_w, client_h, frame_screen_x, frame_screen_y)
+    for the window's client area, or None when the frame's WINDOW extents are
+    unavailable.  The last two are the frame's own SCREEN origin, which
+    _window_relative needs to undo one Qt reading."""
+    try:
+        wbox = frame.get_extents(Atspi.CoordType.WINDOW)
+        frame_w = float(wbox.width)
+        frame_h = float(wbox.height)
+    except Exception:
+        return None
+    if frame_w <= 0 or frame_h <= 0:
+        return None
+    try:
+        return (float(win["client_x"]), float(win["client_y"]), frame_w, frame_h, fx, fy)
+    except (KeyError, TypeError, ValueError):
+        pass
+    # No clientGeometry from KWin: the client area is the bottom of the frame
+    # rectangle, so the decoration height is KWin height - AT-SPI frame height.
+    return (wx, wy + max(0.0, wh - frame_h), frame_w, frame_h, fx, fy)
+
+
+def _window_relative(accessible, origin, Atspi):
+    """An element's (bbox, x, y) relative to the client area, or None.
+
+    Toolkits disagree on which coordinate type is window-relative, and Qt 6
+    on Wayland disagrees with itself within one window (observed in System
+    Settings: QML items report SCREEN extents relative to the window and
+    WINDOW extents shifted by the frame's SCREEN origin, while other items
+    report SCREEN in global terms and WINDOW correctly).  Try WINDOW, then
+    SCREEN as-is, then SCREEN minus the frame's SCREEN origin, and take the
+    first reading whose top-left falls inside the client area."""
+    _ox, _oy, cw, ch, fsx, fsy = origin
+    readings = []
+    try:
+        b = accessible.get_extents(Atspi.CoordType.WINDOW)
+        readings.append((b, float(b.x), float(b.y)))
+    except Exception:
+        pass
+    try:
+        b = accessible.get_extents(Atspi.CoordType.SCREEN)
+        readings.append((b, float(b.x), float(b.y)))
+        readings.append((b, float(b.x) - fsx, float(b.y) - fsy))
+    except Exception:
+        pass
+    for b, rx, ry in readings:
+        if -2.0 <= rx <= cw + 2.0 and -2.0 <= ry <= ch + 2.0:
+            return b, rx, ry
+    return None
 
 
 def _query_tree(Atspi, request):
@@ -482,7 +555,7 @@ def _query_tree(Atspi, request):
             return False
         return True
 
-    def recurse_elements(accessible, depth, offset, app_pid):
+    def recurse_elements(accessible, depth, offset, origin, app_pid):
         if not accessible or depth > max_depth or not budget_left():
             return
         state["nodes"] += 1
@@ -494,9 +567,17 @@ def _query_tree(Atspi, request):
 
                 if role in role_set:
                     try:
-                        bbox = accessible.get_extents(Atspi.CoordType.SCREEN)
-                        x = bbox.x + offset[0]
-                        y = bbox.y + offset[1]
+                        bbox = None
+                        if origin is not None:
+                            rel = _window_relative(accessible, origin, Atspi)
+                            if rel is not None:
+                                bbox, rx, ry = rel
+                                x = rx + origin[0]
+                                y = ry + origin[1]
+                        if bbox is None:
+                            bbox = accessible.get_extents(Atspi.CoordType.SCREEN)
+                            x = bbox.x + offset[0]
+                            y = bbox.y + offset[1]
                         w, h = bbox.width, bbox.height
                         if w <= 0 or h <= 0:
                             pass
@@ -527,7 +608,7 @@ def _query_tree(Atspi, request):
                     return
                 state["lookups"] += 1
                 child = accessible.get_child_at_index(i)
-                recurse_elements(child, depth + 1, offset, app_pid)
+                recurse_elements(child, depth + 1, offset, origin, app_pid)
         except Exception:
             pass
 
@@ -549,10 +630,10 @@ def _query_tree(Atspi, request):
                 continue
             if not frame:
                 continue
-            offset, ambiguous = _frame_offset(frame, app_pid, windows, Atspi)
+            offset, ambiguous, origin = _frame_offset(frame, app_pid, windows, Atspi)
             if ambiguous:
                 ambiguous_pids.add(app_pid)
-            recurse_elements(frame, 1, offset, app_pid)
+            recurse_elements(frame, 1, offset, origin, app_pid)
 
     response = {
         "elements": elements,
