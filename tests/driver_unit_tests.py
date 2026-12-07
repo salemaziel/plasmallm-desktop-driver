@@ -2,14 +2,18 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 import base64
+import hashlib
 import importlib.util
 import io
-import os
 import json
+import os
+import pathlib
+import stat
 import tempfile
 import threading
 import types
 import unittest
+from unittest import mock
 
 from PIL import Image
 
@@ -21,20 +25,19 @@ from plasmallm_driver_helpers import (
     resolve_safe_save_path,
 )
 
-_spec = importlib.util.spec_from_file_location(
-    "plasmallm_desktop_driver",
-    os.path.join(os.path.dirname(__file__), "..", "plasmallm-desktop-driver.py"),
-)
-driver = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(driver)
-Service = driver.PlasmallmDriverService
 
-_helper_spec = importlib.util.spec_from_file_location(
-    "plasmallm_a11y_helper",
-    os.path.join(os.path.dirname(__file__), "..", "plasmallm-a11y-helper.py"),
-)
-a11y = importlib.util.module_from_spec(_helper_spec)
-_helper_spec.loader.exec_module(a11y)
+def load(name, filename):
+    path = pathlib.Path(__file__).resolve().parent.parent / filename
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+driver = load("plasmallm_desktop_driver", "plasmallm-desktop-driver.py")
+Service = driver.PlasmallmDriverService
+a11y = load("plasmallm_a11y_helper", "plasmallm-a11y-helper.py")
+cli = load("plasmallm_cli", "plasmallm-cli.py")
 
 
 class FakeClock:
@@ -517,6 +520,170 @@ class ContextTests(unittest.TestCase):
         self.assertIn("suspended", reason)
         self.assertEqual(driver._a11y_retry_after["tree"], 0.0)
         driver._a11y_retry_after["focus"] = 0.0
+
+
+class WhitelistTests(unittest.TestCase):
+    def make_service(self):
+        fake = types.SimpleNamespace()
+        fake.session_lock = threading.RLock()
+        fake.whitelist = {}
+        fake._token_id = Service._token_id
+        fake._token_hash = Service._token_hash
+        fake._check_whitelist = types.MethodType(Service._check_whitelist, fake)
+        fake._record_whitelist = types.MethodType(Service._record_whitelist, fake)
+        return fake
+
+    def test_whitelist_binds_to_token_sha256_and_exe_script(self):
+        svc = self.make_service()
+        secret = "super-secret-client-token"
+        self.assertTrue(svc._record_whitelist(secret, "/usr/bin/python3", "/opt/cli.py", False, pid="101"))
+        digest = hashlib.sha256(secret.encode()).hexdigest()
+        self.assertIn(digest, svc.whitelist)
+        self.assertNotIn(secret, svc.whitelist)
+        self.assertTrue(svc._check_whitelist(secret, "/usr/bin/python3", "/opt/cli.py", False, pid="102"))
+
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            self.assertFalse(
+                svc._check_whitelist(secret, "/usr/bin/python3", "/tmp/other.py", False, pid="103")
+            )
+        log = buf.getvalue()
+        self.assertIn("[Daemon][Auth] WARNING", log)
+        self.assertNotIn(secret, log)
+
+    def test_deleted_executable_refused_whitelist(self):
+        svc = self.make_service()
+        secret = "deleted-exe-token"
+        self.assertFalse(svc._record_whitelist(secret, "/usr/bin/python3", "/opt/cli.py", True, pid="201"))
+        self.assertEqual(svc.whitelist, {})
+        svc._record_whitelist(secret, "/usr/bin/python3", "/opt/cli.py", False, pid="202")
+        self.assertFalse(svc._check_whitelist(secret, "/usr/bin/python3", "/opt/cli.py", True, pid="203"))
+
+
+class FakeDbusIface:
+    def __init__(self, start_reply=(True, "sess-1", "granted", "{}"), exec_replies=None, info=(False, "", 0, 0, "")):
+        self.start_reply = start_reply
+        self.exec_replies = list(exec_replies or ['{"status": "success"}'])
+        self.info = info
+        self.start_calls = []
+        self.exec_calls = []
+        self.stop_calls = 0
+        self.info_calls = 0
+
+    def StartSessionEx(self, client_token, force, timeout=90):
+        self.start_calls.append((client_token, force, timeout))
+        return self.start_reply
+
+    def ExecuteCommand(self, token, payload_json, timeout=90):
+        self.exec_calls.append((token, json.loads(payload_json), timeout))
+        if len(self.exec_replies) > 1:
+            return self.exec_replies.pop(0)
+        return self.exec_replies[0]
+
+    def GetSessionInfo(self):
+        self.info_calls += 1
+        return self.info
+
+    def StopSession(self, timeout=10):
+        self.stop_calls += 1
+        return True
+
+
+class CliHelperTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "XDG_CONFIG_HOME": os.path.join(self.tmp.name, "cfg"),
+                "XDG_RUNTIME_DIR": os.path.join(self.tmp.name, "run"),
+                "PLASMALLM_CLIENT_TOKEN": "",
+            },
+            clear=False,
+        )
+        self.env_patch.start()
+        self.addCleanup(self.env_patch.stop)
+
+    def test_token_created_with_0600_and_reused(self):
+        tok1 = cli.load_or_create_client_token()
+        path = cli.default_token_path()
+        self.assertTrue(os.path.isfile(path))
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        self.assertEqual(cli.load_or_create_client_token(), tok1)
+        self.assertEqual(cli.load_or_create_client_token("explicit-tok"), "explicit-tok")
+
+    def test_scratch_dir_default_and_save_path_wiring(self):
+        scratch = cli.resolve_scratch_dir()
+        self.assertEqual(scratch, os.path.join(os.environ["XDG_RUNTIME_DIR"], "plasmallm-driver"))
+        self.assertEqual(stat.S_IMODE(os.stat(scratch).st_mode), 0o700)
+        wired_png = cli.inject_save_paths("get_desktop_state", {"format": "png"}, scratch, seq=1)
+        self.assertTrue(wired_png["save_path"].startswith(scratch) and wired_png["save_path"].endswith(".png"))
+        wired_click = cli.inject_save_paths("click", {"nx": 500, "ny": 500}, scratch, seq=2)
+        self.assertEqual(len(wired_click["save_paths"]), 1)
+        self.assertTrue(wired_click["save_paths"][0].endswith(".jpg"))
+        inline = cli.inject_save_paths("get_desktop_state", {}, scratch, inline_base64=True)
+        self.assertNotIn("save_path", inline)
+
+    def test_busy_prevents_stop_session_and_exits_3(self):
+        iface = FakeDbusIface(start_reply=(False, "", "busy", '{"owner_name": "PlasmaLLM", "owner_pid": 99}'))
+        args = cli.build_parser().parse_args(["state"])
+        out, err = io.StringIO(), io.StringIO()
+        code = cli.run_cli_session(iface, args, out=out, err=err)
+        self.assertEqual(code, 3)
+        self.assertEqual(iface.stop_calls, 0)
+        payload = json.loads(out.getvalue().strip())
+        self.assertEqual(payload["error_code"], "busy")
+        self.assertEqual(err.getvalue(), "")
+
+    def test_session_lost_queries_info_and_exits_5(self):
+        iface = FakeDbusIface(
+            exec_replies=[json.dumps({"status": "error", "message": "Not authenticated or session inactive"})],
+            info=(True, "OtherClient", 4321, 1000, "abc123def456"),
+        )
+        args = cli.build_parser().parse_args(["click", "500", "500"])
+        out, err = io.StringIO(), io.StringIO()
+        code = cli.run_cli_session(iface, args, out=out, err=err)
+        self.assertEqual(code, 5)
+        self.assertEqual(iface.info_calls, 1)
+        self.assertEqual(iface.stop_calls, 0)
+        payload = json.loads(out.getvalue().strip())
+        self.assertIn("OtherClient", payload["message"])
+        self.assertIn("4321", payload["message"])
+
+    def test_batch_outputs_strict_jsonl_and_stops_session(self):
+        iface = FakeDbusIface(
+            exec_replies=[
+                json.dumps({"status": "success", "image": "/tmp/a.jpg"}),
+                json.dumps({"status": "success", "result": True}),
+            ]
+        )
+        args = cli.build_parser().parse_args(["--batch", "-"])
+        stdin = io.StringIO(
+            '{"method": "get_desktop_state", "params": {"include_tree": false}}\n'
+            "\n"
+            "{not valid json\n"
+            '{"method": "click", "params": {"nx": 100, "ny": 200}}\n'
+        )
+        out, err = io.StringIO(), io.StringIO()
+        code = cli.run_cli_session(iface, args, out=out, err=err, stdin=stdin)
+        self.assertEqual(code, 1)
+        self.assertEqual(iface.stop_calls, 1)
+        lines = [json.loads(line) for line in out.getvalue().strip().splitlines()]
+        self.assertEqual(len(lines), 3)
+        self.assertEqual(lines[0]["status"], "success")
+        self.assertEqual(lines[1]["status"], "error")
+        self.assertEqual(lines[2]["status"], "success")
+
+    def test_stop_subcommand_and_keep_session_rejected(self):
+        parser = cli.build_parser()
+        with mock.patch("sys.stderr", io.StringIO()):
+            with self.assertRaises(SystemExit) as stop_ctx:
+                parser.parse_args(["stop"])
+            self.assertEqual(stop_ctx.exception.code, 2)
+            with self.assertRaises(SystemExit) as keep_ctx:
+                parser.parse_args(["--keep-session", "state"])
+            self.assertEqual(keep_ctx.exception.code, 2)
 
 
 if __name__ == "__main__":

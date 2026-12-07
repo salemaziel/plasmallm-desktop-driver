@@ -26,7 +26,7 @@ import signal
 import argparse
 import queue
 import tempfile
-from typing import Callable, List, Optional, Tuple, Union
+from typing import Callable, Dict, List, Optional, Set, Tuple, Union
 
 from plasmallm_driver_helpers import (
     CooldownTracker,
@@ -1130,6 +1130,9 @@ class SessionRequest:
     expected_owner_token: str
     replaces_app: str
     replaces_pid: str
+    exe_path: str = ""
+    script_path: str = ""
+    exe_deleted: bool = False
     auth_proc: Optional[subprocess.Popen] = None
 
 
@@ -1184,7 +1187,7 @@ class PlasmallmDriverService(dbus.service.Object):
         self._auth_threads = []
         self._reap_threads = []
         self.loop = None
-        self.whitelist = set()
+        self.whitelist: Dict[str, Set[Tuple[str, str]]] = {}
         # Operating context.  All fields are guarded by context_lock.  Window
         # queries run only on the worker thread; the GLib main loop (session
         # stop) resets this state without ever calling KWin.
@@ -1352,6 +1355,57 @@ class PlasmallmDriverService(dbus.service.Object):
     def _token_id(token):
         return hashlib.sha256(token.encode()).hexdigest()[:12] if token else ""
 
+    @staticmethod
+    def _token_hash(token):
+        return hashlib.sha256(token.encode()).hexdigest() if token else ""
+
+    def _check_whitelist(self, client_token, exe_path, script_path, exe_deleted, pid=""):
+        if not client_token:
+            return False
+        token_hash = self._token_hash(client_token)
+        token_id = self._token_id(client_token)
+        with self.session_lock:
+            allowed = self.whitelist.get(token_hash)
+            if not allowed:
+                return False
+            if exe_deleted:
+                print(
+                    f"[Daemon][Auth] WARNING: Deleted executable presented warm token "
+                    f"(pid={pid}, exe={exe_path!r}, script={script_path!r}, token_id={token_id})"
+                )
+                return False
+            if not exe_path or (exe_path, script_path) not in allowed:
+                print(
+                    f"[Daemon][Auth] WARNING: Warm token presented by different caller "
+                    f"(pid={pid}, exe={exe_path!r}, script={script_path!r}, token_id={token_id}, "
+                    f"known_count={len(allowed)})"
+                )
+                return False
+            return True
+
+    def _record_whitelist(self, client_token, exe_path, script_path, exe_deleted, pid=""):
+        if not client_token:
+            return False
+        token_id = self._token_id(client_token)
+        if exe_deleted or not exe_path:
+            print(
+                f"[Daemon][Auth] Refusing to whitelist caller "
+                f"(exe_deleted={exe_deleted}, pid={pid}, exe={exe_path!r}, "
+                f"script={script_path!r}, token_id={token_id})"
+            )
+            return False
+        token_hash = self._token_hash(client_token)
+        with self.session_lock:
+            bucket = self.whitelist.setdefault(token_hash, set())
+            added = (exe_path, script_path) not in bucket
+            bucket.add((exe_path, script_path))
+        if added:
+            print(
+                f"[Daemon][Auth] Whitelisted caller "
+                f"(pid={pid}, exe={exe_path!r}, script={script_path!r}, token_id={token_id})"
+            )
+        return True
+
     def _busy_detail(self):
         return {
             "owner_name": self.owner_app_name,
@@ -1403,45 +1457,75 @@ class PlasmallmDriverService(dbus.service.Object):
 
     def _start_session_impl(self, client_token, force, sender, callback):
         callbacks = [callback]
-        pid, exe_path, script_path, app_name, _ = self.get_caller_info(sender)
+        pid, exe_path, script_path, app_name, exe_deleted = self.get_caller_info(sender)
+        token_id = self._token_id(client_token) or "none"
         if not pid:
+            print(f"[Daemon][Auth] Denied session start: missing caller PID (token_id={token_id})")
             self._resolve_start_callbacks(callbacks, False, "", "denied")
             return
         identity = (exe_path, script_path) if exe_path else f"pid:{pid}"
 
         with self.session_lock:
             if self.owner_pid == pid:
+                print(
+                    f"[Daemon][Auth] Same-PID reuse (pid={pid}, exe={exe_path!r}, "
+                    f"script={script_path!r}, token_id={token_id}, pending={self.session_pending})"
+                )
                 if self.session_pending:
                     self._pending_start_callbacks.append(callback)
                 else:
                     self._resolve_start_callbacks(callbacks, True, self.token, "granted")
                 return
             if self._challenger and self._challenger.pid == pid:
+                print(
+                    f"[Daemon][Auth] Same-PID challenger join (pid={pid}, exe={exe_path!r}, "
+                    f"script={script_path!r}, token_id={token_id})"
+                )
                 self._challenger.callbacks.append(callback)
                 return
             retry_after = self._cooldowns.retry_after(identity)
             if retry_after > 0:
+                print(
+                    f"[Daemon][Auth] Rate-limited (pid={pid}, exe={exe_path!r}, "
+                    f"script={script_path!r}, token_id={token_id}, retry_after_s={retry_after:.2f})"
+                )
                 self._resolve_start_callbacks(
                     callbacks, False, "", "rate_limited", {"retry_after_s": retry_after}
                 )
                 return
             if self.token and (not force or self._challenger is not None):
+                print(
+                    f"[Daemon][Auth] Busy (pid={pid}, exe={exe_path!r}, "
+                    f"script={script_path!r}, token_id={token_id}, owner_pid={self.owner_pid})"
+                )
                 self._resolve_start_callbacks(callbacks, False, "", "busy", self._busy_detail())
                 return
             request = SessionRequest(
                 token=str(uuid.uuid4()), pid=pid, sender=sender, app_name=app_name,
                 identity=identity, client_token=client_token, callbacks=callbacks,
                 expected_owner_token=self.token, replaces_app=self.owner_app_name,
-                replaces_pid=self.owner_pid,
+                replaces_pid=self.owner_pid, exe_path=exe_path,
+                script_path=script_path, exe_deleted=exe_deleted,
             )
             if self.token:
                 self._challenger = request
             else:
                 self._set_session_owner(request)
+            whitelisted = self._check_whitelist(
+                client_token, exe_path, script_path, exe_deleted, pid=pid
+            )
 
-        if client_token and client_token in self.whitelist:
+        if whitelisted:
+            print(
+                f"[Daemon][Auth] Whitelist hit (pid={pid}, exe={exe_path!r}, "
+                f"script={script_path!r}, token_id={token_id}, force={bool(force)})"
+            )
             self._on_auth_result(request, None)
         else:
+            print(
+                f"[Daemon][Auth] Consent required (pid={pid}, exe={exe_path!r}, "
+                f"script={script_path!r}, token_id={token_id}, force={bool(force)})"
+            )
             try:
                 self._auth_threads = [t for t in self._auth_threads if t.is_alive()]
                 thread = threading.Thread(target=self.run_auth_and_negotiate, args=(request,), daemon=True)
@@ -1466,6 +1550,8 @@ class PlasmallmDriverService(dbus.service.Object):
         env = os.environ.copy()
         env["PLASMALLM_APP_NAME"] = request.app_name
         env["PLASMALLM_PID"] = request.pid
+        env["PLASMALLM_EXE"] = request.exe_path
+        env["PLASMALLM_SCRIPT"] = request.script_path
         if request.expected_owner_token:
             env["PLASMALLM_REPLACES_APP"] = request.replaces_app
             env["PLASMALLM_REPLACES_PID"] = request.replaces_pid
@@ -1500,25 +1586,43 @@ class PlasmallmDriverService(dbus.service.Object):
     def _on_auth_result(self, request, reason):
         old_procs = ()
         took_over = False
+        token_id = self._token_id(request.client_token) or "none"
         with self.session_lock:
             if request is self._challenger:
                 if reason:
+                    print(
+                        f"[Daemon][Auth] Challenger {reason} (pid={request.pid}, "
+                        f"exe={request.exe_path!r}, script={request.script_path!r}, token_id={token_id})"
+                    )
                     self._cancel_challenger(reason)
                     return
                 self._challenger = None
                 if self.token not in ("", request.expected_owner_token):
+                    print(
+                        f"[Daemon][Auth] Challenger lost race (busy) (pid={request.pid}, "
+                        f"exe={request.exe_path!r}, script={request.script_path!r}, token_id={token_id})"
+                    )
                     self._resolve_start_callbacks(
                         request.callbacks, False, "", "busy", self._busy_detail()
                     )
                     return
                 if self.token:
                     took_over = True
+                    print(
+                        f"[Daemon][Auth] Takeover approved (pid={request.pid}, "
+                        f"exe={request.exe_path!r}, script={request.script_path!r}, "
+                        f"token_id={token_id}, replaced_pid={self.owner_pid})"
+                    )
                     old_procs = self._clear_session_owner("superseded")
                 self._set_session_owner(request)
             elif request is not self._owner_request:
                 return
 
         if reason:
+            print(
+                f"[Daemon][Auth] Auth {reason} (pid={request.pid}, "
+                f"exe={request.exe_path!r}, script={request.script_path!r}, token_id={token_id})"
+            )
             self.stop_session_impl(reason=reason)
             return
         for proc in old_procs:
@@ -1526,7 +1630,18 @@ class PlasmallmDriverService(dbus.service.Object):
         if took_over:
             self._emit_session_status(False, "superseded")
         if request.client_token:
-            self.whitelist.add(request.client_token)
+            self._record_whitelist(
+                request.client_token,
+                request.exe_path,
+                request.script_path,
+                request.exe_deleted,
+                pid=request.pid,
+            )
+        else:
+            print(
+                f"[Daemon][Auth] Authorized without client_token (pid={request.pid}, "
+                f"exe={request.exe_path!r}, script={request.script_path!r})"
+            )
         self.start_portal_on_main(request)
 
     def start_portal_on_main(self, request):

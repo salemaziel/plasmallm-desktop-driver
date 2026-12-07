@@ -3,7 +3,7 @@ Version:        1.0.0
 Release:        1%{?dist}
 Summary:        General-purpose LLM desktop automation driver daemon
 License:        GPL-2.0-or-later
-URL:            https://github.com/joshuaroman/plasmallm-desktop-driver
+URL:            https://github.com/joshuaeroman/plasmallm-desktop-driver
 Source0:        %{name}-%{version}.tar.gz
 BuildArch:      noarch
 
@@ -15,6 +15,7 @@ Requires:       (python3-pyside6 or python3-pyqt6)
 Requires:       gstreamer1
 Requires:       gstreamer1-plugins-base
 Requires:       pipewire-gstreamer
+Recommends:     wl-clipboard
 
 %description
 Companion driver daemon for general-purpose LLM desktop automation and the PlasmaLLM KDE widget.
@@ -33,6 +34,7 @@ rm -rf $RPM_BUILD_ROOT
 
 %files
 /opt/plasmallm-desktop-driver/
+/usr/bin/plasmallm-cli
 /usr/lib/systemd/user/plasmallm-desktop-driver.service
 /usr/share/applications/com.joshuaroman.plasmallm.DesktopDriver.desktop
 

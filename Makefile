@@ -18,6 +18,7 @@ INSTALL_PY_FILES := \
 	plasmallm-auth-dialog.py \
 	plasmallm-indicator.py \
 	plasmallm-a11y-helper.py \
+	plasmallm-cli.py \
 	test/plasmallm-test-applet.py
 
 install:
@@ -30,7 +31,10 @@ install:
 	         $(DESTDIR)$(PREFIX)/plasmallm-auth-dialog.py \
 	         $(DESTDIR)$(PREFIX)/plasmallm-indicator.py \
 	         $(DESTDIR)$(PREFIX)/plasmallm-a11y-helper.py \
+	         $(DESTDIR)$(PREFIX)/plasmallm-cli.py \
 	         $(DESTDIR)$(PREFIX)/check_deps.sh
+	@install -d $(DESTDIR)/usr/bin
+	@ln -sf $(PREFIX)/plasmallm-cli.py $(DESTDIR)/usr/bin/plasmallm-cli
 	@install -d $(DESTDIR)/usr/lib/systemd/user
 	@cat packaging/systemd/plasmallm-desktop-driver.service | \
 		sed "s|/opt/plasmallm-desktop-driver|$(PREFIX)|" > \
@@ -58,6 +62,8 @@ install-user:
 	cat packaging/com.joshuaroman.plasmallm.DesktopDriver.desktop | \
 		sed "s|EXEC_PATH|$$PYTHON_EXEC $(PWD)/plasmallm-desktop-driver.py|" > \
 		$(HOME)/.local/share/applications/com.joshuaroman.plasmallm.DesktopDriver.desktop
+	@mkdir -p $(HOME)/.local/bin
+	@ln -sf $(PWD)/plasmallm-cli.py $(HOME)/.local/bin/plasmallm-cli
 	@systemctl --user daemon-reload
 	@chmod 644 $(HOME)/.local/share/applications/com.joshuaroman.plasmallm.DesktopDriver.desktop
 	@echo "User installation complete. Scripts will run from $(PWD)."
@@ -89,6 +95,7 @@ deb: package-version
 	echo "Priority: optional" >> $$DEB_DIR/DEBIAN/control; \
 	echo "Architecture: all" >> $$DEB_DIR/DEBIAN/control; \
 	echo "Depends: python3, python3-dbus, python3-gi, python3-pyside6 | python3-pyqt6, python3-pillow, gstreamer1.0-tools, gstreamer1.0-pipewire" >> $$DEB_DIR/DEBIAN/control; \
+	echo "Recommends: wl-clipboard" >> $$DEB_DIR/DEBIAN/control; \
 	echo "Maintainer: Joshua Roman <jeroman1192@gmail.com>" >> $$DEB_DIR/DEBIAN/control; \
 	echo "Description: General-purpose LLM desktop automation driver daemon" >> $$DEB_DIR/DEBIAN/control; \
 	echo " Companion driver daemon for general-purpose LLM desktop automation and the PlasmaLLM KDE widget." >> $$DEB_DIR/DEBIAN/control; \

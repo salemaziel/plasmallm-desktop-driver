@@ -128,10 +128,18 @@ def get_native_stylesheet(app):
 
 
 class AuthDialog(QWidget):
-    def __init__(self, app_name, pid, replaces_app="", replaces_pid=""):
+    def __init__(
+        self,
+        app_name,
+        pid,
+        exe_path="",
+        script_path="",
+        replaces_app="",
+        replaces_pid="",
+    ):
         super().__init__()
         self.setWindowTitle("PlasmaLLM Client Connection Request")
-        self.resize(550, 390)
+        self.resize(550, 420)
 
         # Stays on top, dialog style
         self.setWindowFlags(
@@ -141,7 +149,7 @@ class AuthDialog(QWidget):
             | Qt.WindowType.WindowTitleHint
         )
 
-        self.setup_ui(app_name, pid, replaces_app, replaces_pid)
+        self.setup_ui(app_name, pid, exe_path, script_path, replaces_app, replaces_pid)
         self.center_on_screen()
 
         # Watchdog timer to automatically close if the daemon dies/crashes
@@ -159,7 +167,7 @@ class AuthDialog(QWidget):
         except Exception:
             sys.exit(1)
 
-    def setup_ui(self, app_name, pid, replaces_app, replaces_pid):
+    def setup_ui(self, app_name, pid, exe_path, script_path, replaces_app, replaces_pid):
         # Apply the native stylesheet
         self.setStyleSheet(get_native_stylesheet(QApplication.instance()))
 
@@ -205,16 +213,23 @@ class AuthDialog(QWidget):
         lbl_title.setFont(title_font)
         content_layout.addWidget(lbl_title)
 
-        # Caller Application Info
-        escaped_app = html.escape(app_name)
-        app_text = f"The client application <b>{escaped_app}</b>"
+        # Caller Application Info — lead with unspoofable /proc/<pid>/exe and script
+        caller_lines = []
+        if exe_path:
+            caller_lines.append(f"<b>Executable:</b> <code>{html.escape(exe_path)}</code>")
+        else:
+            caller_lines.append("<b>Executable:</b> <i>unavailable</i>")
+        if script_path:
+            caller_lines.append(f"<b>Script:</b> <code>{html.escape(script_path)}</code>")
+        app_line = f"Reported app: <b>{html.escape(app_name)}</b>"
         if pid:
-            escaped_pid = html.escape(str(pid))
-            app_text += f" (PID: {escaped_pid})"
-        app_text += " is requesting to connect to your PlasmaLLM Desktop Driver."
+            app_line += f" (PID: {html.escape(str(pid))})"
+        app_line += " is requesting to connect to your PlasmaLLM Desktop Driver."
+        caller_lines.append(app_line)
 
-        lbl_app = QLabel(app_text)
+        lbl_app = QLabel("<br/>".join(caller_lines))
         lbl_app.setWordWrap(True)
+        lbl_app.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         content_layout.addWidget(lbl_app)
 
         if replaces_app or replaces_pid:
@@ -306,15 +321,23 @@ def main():
     parser.add_argument(
         "--pid", default="", help="PID of application requesting session"
     )
+    parser.add_argument(
+        "--exe", default="", help="Executable path of process requesting session"
+    )
+    parser.add_argument(
+        "--script", default="", help="Script or module path of process requesting session"
+    )
     args = parser.parse_args()
 
     app_name = os.environ.get("PLASMALLM_APP_NAME", args.app)
     pid = os.environ.get("PLASMALLM_PID", args.pid)
+    exe_path = os.environ.get("PLASMALLM_EXE", args.exe)
+    script_path = os.environ.get("PLASMALLM_SCRIPT", args.script)
     replaces_app = os.environ.get("PLASMALLM_REPLACES_APP", "")
     replaces_pid = os.environ.get("PLASMALLM_REPLACES_PID", "")
 
     app = QApplication(sys.argv)
-    dialog = AuthDialog(app_name, pid, replaces_app, replaces_pid)
+    dialog = AuthDialog(app_name, pid, exe_path, script_path, replaces_app, replaces_pid)
     dialog.show()
     sys.exit(app.exec())
 

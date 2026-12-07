@@ -50,6 +50,24 @@ check_gui_library() {
     fi
 }
 
+check_optional_clipboard() {
+    if command -v wl-paste &> /dev/null; then
+        echo "   [OK] wl-paste found (optional clipboard reader)."
+    elif command -v xclip &> /dev/null; then
+        echo "   [OK] xclip found (optional clipboard reader)."
+    else
+        echo "   [INFO] Neither wl-paste nor xclip found (optional; needed for read_selection)."
+    fi
+}
+
+check_optional_atspi() {
+    if python3 -c "import gi; gi.require_version('Atspi', '2.0'); from gi.repository import Atspi" &> /dev/null; then
+        echo "   [OK] gi.repository.Atspi found (optional accessibility tree)."
+    else
+        echo "   [INFO] gi.repository.Atspi not found (optional; accessibility tree will be unavailable)."
+    fi
+}
+
 MISSING_DEPS=0
 
 check_cmd python3 || MISSING_DEPS=1
@@ -59,6 +77,8 @@ check_python_module dbus || MISSING_DEPS=1
 check_python_module dbus_next || MISSING_DEPS=1
 check_python_gi || MISSING_DEPS=1
 check_gui_library || MISSING_DEPS=1
+check_optional_clipboard
+check_optional_atspi
 
 if [ $MISSING_DEPS -ne 0 ]; then
     echo ""
