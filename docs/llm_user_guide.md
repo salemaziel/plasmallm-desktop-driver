@@ -352,12 +352,12 @@ To allow LLMs to directly invoke these functions as structured tool calls, clien
   },
   {
     "name": "apply_window_action",
-    "description": "Safely apply window manager actions (minimize, maximize, restore, close, move_resize) on KWin windows.",
+    "description": "Safely apply window manager actions (minimize, maximize, restore, activate, close, move_resize) on KWin windows.",
     "parameters": {
       "type": "object",
       "properties": {
         "uuid": {"type": "string", "description": "Window UUID (e.g. 'w1')"},
-        "action": {"type": "string", "enum": ["minimize", "maximize", "restore", "close", "move_resize"]},
+        "action": {"type": "string", "enum": ["minimize", "maximize", "restore", "activate", "close", "move_resize"]},
         "nx": {"type": "number", "description": "Normalized X coordinate for move_resize"},
         "ny": {"type": "number", "description": "Normalized Y coordinate for move_resize"},
         "nw": {"type": "number", "description": "Normalized width for move_resize"},

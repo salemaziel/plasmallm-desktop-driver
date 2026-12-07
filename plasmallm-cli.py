@@ -334,7 +334,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_window = sub.add_parser("window", parents=[global_parent], help="Apply window action via KWin")
     p_window.add_argument("uuid", help="Window short ID (e.g. w1)")
-    p_window.add_argument("action", choices=["minimize", "maximize", "restore", "close", "move_resize"])
+    p_window.add_argument("action", choices=["minimize", "maximize", "restore", "activate", "close", "move_resize"])
     p_window.add_argument("--nx", type=float, default=None)
     p_window.add_argument("--ny", type=float, default=None)
     p_window.add_argument("--nw", type=float, default=None)
