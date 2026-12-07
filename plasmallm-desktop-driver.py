@@ -4250,6 +4250,9 @@ def main():
     )
     args = parser.parse_args()
 
+    # Foreground runs without `python3 -u` would otherwise hold log lines in a block buffer.
+    sys.stdout.reconfigure(line_buffering=True)
+
     dbus.mainloop.glib.threads_init()
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
     session_bus = dbus.SessionBus()
