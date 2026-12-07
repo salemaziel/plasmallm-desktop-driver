@@ -259,7 +259,7 @@ Narrow the capture and accessibility search, and remap coordinate inputs, to one
 ```json
 {"method": "apply_window_action", "params": {"uuid": "w1", "action": "minimize"}}
 ```
-`action` is one of `minimize`, `maximize`, `restore`, `close`, `move_resize` (with `nx`, `ny`, `nw`, `nh`). Window ids are the short `wN` ids only.
+`action` is one of `minimize`, `maximize`, `restore`, `activate` (raise and focus), `close`, `move_resize` (with `nx`, `ny`, `nw`, `nh`). Window ids are the short `wN` ids only.
 
 ### D. Read Selection
 Sends `ctrl+c` and reads the clipboard with `wl-paste` (or `xclip` as a fallback). This overwrites the clipboard.

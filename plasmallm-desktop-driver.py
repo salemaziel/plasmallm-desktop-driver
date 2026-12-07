@@ -4164,7 +4164,7 @@ class PlasmallmDriverService(dbus.service.Object):
                     return {"status": "error", "message": "Missing 'action' parameter"}
                 
                 # Sanitize input parameters to prevent JavaScript code injection into KWin script
-                if action not in ("minimize", "maximize", "restore", "close", "move_resize"):
+                if action not in ("minimize", "maximize", "restore", "activate", "close", "move_resize"):
                     return {"status": "error", "message": f"Invalid action: {action}"}
                 if target_uuid not in self.window_id_map:
                     return {"status": "error", "message": f"Window not found or invalid: {target_uuid}"}
@@ -4219,6 +4219,14 @@ class PlasmallmDriverService(dbus.service.Object):
                                 w.minimized = false;
                                 w.setMaximize(false, false);
                                 appliedAction = "restore";
+                            }} else if ({json.dumps(action)} === "activate") {{
+                                w.minimized = false;
+                                if (typeof workspace.activeWindow !== "undefined") {{
+                                    workspace.activeWindow = w;
+                                }} else {{
+                                    workspace.activeClient = w;
+                                }}
+                                appliedAction = "activate";
                             }} else if ({json.dumps(action)} === "close") {{
                                 w.closeWindow();
                                 appliedAction = "close";
