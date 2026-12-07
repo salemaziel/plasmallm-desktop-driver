@@ -139,7 +139,6 @@ class AuthDialog(QWidget):
     ):
         super().__init__()
         self.setWindowTitle("PlasmaLLM Client Connection Request")
-        self.resize(550, 420)
 
         # Stays on top, dialog style
         self.setWindowFlags(
@@ -150,6 +149,7 @@ class AuthDialog(QWidget):
         )
 
         self.setup_ui(app_name, pid, exe_path, script_path, replaces_app, replaces_pid)
+        self.fit_to_contents()
         self.center_on_screen()
 
         # Watchdog timer to automatically close if the daemon dies/crashes
@@ -292,6 +292,23 @@ class AuthDialog(QWidget):
 
         content_layout.addLayout(btn_layout)
         main_layout.addLayout(content_layout)
+
+    def fit_to_contents(self):
+        # Size the window from its content instead of a fixed size, so wrapped
+        # text (long script paths, larger system fonts) is never clipped.
+        width = max(560, self.sizeHint().width())
+        layout = self.layout()
+        if layout is not None and layout.hasHeightForWidth():
+            height = layout.totalHeightForWidth(width)
+        else:
+            height = self.sizeHint().height()
+        screen = QApplication.primaryScreen()
+        if screen:
+            avail = screen.availableGeometry()
+            width = min(width, avail.width())
+            height = min(height, avail.height())
+        self.setMinimumSize(width, height)
+        self.resize(width, height)
 
     def center_on_screen(self):
         primary_screen = QApplication.primaryScreen()
