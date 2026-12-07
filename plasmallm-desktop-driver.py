@@ -4100,7 +4100,7 @@ class PlasmallmDriverService(dbus.service.Object):
                     "windows": windows_list,
                     "accessibility_tree": accessibility_tree,
                     **self._context_response_fields(),
-                    **self._capture_meta(opts),
+                    **self._capture_meta(opts, bounds=crop_bounds),
                 }
                 if tree_error:
                     result["accessibility_tree_error"] = tree_error
