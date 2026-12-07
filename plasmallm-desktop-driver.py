@@ -28,7 +28,12 @@ import queue
 import tempfile
 from typing import Callable, List, Optional, Tuple, Union
 
-from plasmallm_driver_helpers import CooldownTracker, parse_interpreter_script
+from plasmallm_driver_helpers import (
+    CooldownTracker,
+    parse_capture_options,
+    parse_interpreter_script,
+    resolve_safe_save_path,
+)
 
 try:
     import dbus
@@ -1764,8 +1769,9 @@ class PlasmallmDriverService(dbus.service.Object):
 
 
     def _execute_screenshot(
-        self, window="full", draw_target=None, draw_drag=None, preloaded_img=None, save_path=None
+        self, window="full", draw_target=None, draw_drag=None, preloaded_img=None, save_path=None, opts=None
     ) -> dict:
+        opts = opts or parse_capture_options({})
         try:
             if window == "full" and preloaded_img is not None:
                 img = preloaded_img.copy()
@@ -1883,28 +1889,23 @@ class PlasmallmDriverService(dbus.service.Object):
 
                 img = Image.alpha_composite(img, overlay).convert("RGB")
 
-            scale_factor = getattr(self.portal, "scale_factor", 1.0)
-            if scale_factor > 0:
-                dpi_scale_multiplier = 1.0 / scale_factor
-            else:
-                dpi_scale_multiplier = 1.0
+            if opts.crop:
+                img = self._crop_to_context_fraction(img, opts.crop, from_context=True)
 
-            # Apply display scale factor reduction AND an additional 50% reduction for token savings
-            total_scale = dpi_scale_multiplier * 0.5
-            new_w = max(1, int(orig_w * total_scale))
-            new_h = max(1, int(orig_h * total_scale))
+            # Display scale factor reduction plus the requested scale (default 50% for token savings)
+            img = self._resize_for_opts(img, opts)
 
-            img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
-
+            result = {"status": "success", "image_format": opts.fmt}
+            if opts.crop:
+                result["crop_bounds"] = dict(opts.crop)
             if save_path:
-                if self._save_pil_to_file(img, save_path):
-                    return {"status": "success", "image": save_path}
+                saved = self._save_pil_to_file(img, save_path, opts.fmt, opts.quality_or(95))
+                if saved:
+                    result["image"] = saved
+                    return result
 
-            buffered = io.BytesIO()
-            img.convert("RGB").save(buffered, format="JPEG", quality=95)
-            img_data = base64.b64encode(buffered.getvalue()).decode("utf-8")
-
-            return {"status": "success", "image": img_data}
+            result["image"] = self._pil_to_b64(img, opts.fmt, opts.quality_or(95))
+            return result
         except FileNotFoundError:
             msg = "Screenshot capture failed: 'gst-launch-1.0' binary not found. Please install GStreamer."
             print(f"[Screenshot] Error: {msg}")
@@ -2212,7 +2213,7 @@ class PlasmallmDriverService(dbus.service.Object):
                 continue
         return res
 
-    def _execute_screenshot_grid(self, max_width: int, rows: int, cols: int, preloaded_img: Optional[Image.Image] = None, save_path: Optional[str] = None) -> dict:
+    def _execute_screenshot_grid(self, max_width: int, rows: int, cols: int, preloaded_img: Optional[Image.Image] = None, save_path: Optional[str] = None, opts=None) -> dict:
         """
         Capture a full-screen screenshot overlaid with a coordinate ruler grid.
 
@@ -2220,6 +2221,7 @@ class PlasmallmDriverService(dbus.service.Object):
         compatibility but are not used. The grid is drawn at fixed intervals aligned
         to the 0–1000 normalized coordinate system (major ticks at 250/500/750).
         """
+        opts = opts or parse_capture_options({})
         try:
             if preloaded_img is not None:
                 img = preloaded_img.copy()
@@ -2232,15 +2234,9 @@ class PlasmallmDriverService(dbus.service.Object):
                 portal_h = self.portal.height if self.portal.height > 0 else orig_h
                 self.portal.move_mouse(portal_w / 2.0, portal_h / 2.0)
 
-            scale_factor = getattr(self.portal, "scale_factor", 1.0)
-            base_multiplier = 1.0 / scale_factor if scale_factor > 0 else 1.0
-
-            # Apply display scale factor reduction AND an additional 50% reduction for token savings
-            dpi_scale_multiplier = base_multiplier * 0.5
-
-            new_w = max(1, int(orig_w * dpi_scale_multiplier))
-            new_h = max(1, int(orig_h * dpi_scale_multiplier))
-            img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+            # Display scale factor reduction plus the requested scale (default 50% for token savings)
+            img = self._resize_for_opts(img, opts)
+            new_w, new_h = img.size
 
             img = img.convert("RGB")
 
@@ -2334,13 +2330,12 @@ class PlasmallmDriverService(dbus.service.Object):
                     )
 
             if save_path:
-                if self._save_pil_to_file(final_img, save_path):
-                    return {"status": "success", "image": save_path}
+                saved = self._save_pil_to_file(final_img, save_path, opts.fmt, opts.quality_or(95))
+                if saved:
+                    return {"status": "success", "image": saved, "image_format": opts.fmt}
 
-            buffered = io.BytesIO()
-            final_img.convert("RGB").save(buffered, format="JPEG", quality=95)
-            img_data = base64.b64encode(buffered.getvalue()).decode("utf-8")
-            return {"status": "success", "image": img_data}
+            img_data = self._pil_to_b64(final_img, opts.fmt, opts.quality_or(95))
+            return {"status": "success", "image": img_data, "image_format": opts.fmt}
         except FileNotFoundError:
             msg = "Screenshot capture failed: 'gst-launch-1.0' binary not found. Please install GStreamer."
             print(f"[Screenshot] Error: {msg}")
@@ -2363,7 +2358,9 @@ class PlasmallmDriverService(dbus.service.Object):
         preloaded_img: Optional[Image.Image] = None,
         zoom: str = "broad",
         save_path: Optional[str] = None,
+        opts=None,
     ) -> dict:
+        opts = opts or parse_capture_options({})
         try:
             if preloaded_img is not None:
                 img = preloaded_img.copy()
@@ -2703,17 +2700,20 @@ class PlasmallmDriverService(dbus.service.Object):
                 cropped_img = cropped_img.convert("RGBA")
             cropped_img = Image.alpha_composite(cropped_img, overlay).convert("RGB")
 
+            # Region crops keep their physical-pixel size unless the caller asked for a scale.
+            if opts.scale_given:
+                cropped_img = self._resize_for_opts(cropped_img, opts)
+
             if return_pil:
                 return {"status": "success", "pil_image": cropped_img}
 
             if save_path:
-                if self._save_pil_to_file(cropped_img, save_path):
-                    return {"status": "success", "image": save_path}
+                saved = self._save_pil_to_file(cropped_img, save_path, opts.fmt, opts.quality_or(95))
+                if saved:
+                    return {"status": "success", "image": saved, "image_format": opts.fmt}
 
-            buffered = io.BytesIO()
-            cropped_img.convert("RGB").save(buffered, format="JPEG", quality=95)
-            img_data = base64.b64encode(buffered.getvalue()).decode("utf-8")
-            return {"status": "success", "image": img_data}
+            img_data = self._pil_to_b64(cropped_img, opts.fmt, opts.quality_or(95))
+            return {"status": "success", "image": img_data, "image_format": opts.fmt}
         except FileNotFoundError:
             msg = "Screenshot capture failed: 'gst-launch-1.0' binary not found. Please install GStreamer."
             print(f"[Screenshot] Error: {msg}")
@@ -2734,7 +2734,9 @@ class PlasmallmDriverService(dbus.service.Object):
         draw_grid=True,
         preloaded_img=None,
         zoom="broad",
+        opts=None,
     ):
+        opts = opts or parse_capture_options({})
         if wait_time > 0:
             time.sleep(wait_time)  # Wait for UI rendering/state update
 
@@ -2750,7 +2752,28 @@ class PlasmallmDriverService(dbus.service.Object):
         screen_w = self.portal.width
         screen_h = self.portal.height
 
-        if path is not None and len(path) > 0:
+        if opts.crop:
+            # A caller-supplied crop replaces the automatic click/drag zone.
+            cx, cy, cw, ch = self._logical_crop_rect(opts.crop)
+            if cw > 0 and ch > 0:
+                res = self._execute_screenshot_region(
+                    cx,
+                    cy,
+                    cw,
+                    ch,
+                    draw_target=draw_target,
+                    draw_target_label=draw_target_label,
+                    draw_drag=draw_drag,
+                    return_pil=return_pil,
+                    draw_cartesian=False,
+                    draw_cartesian_overlay=True,
+                    preloaded_img=preloaded_img,
+                    zoom=zoom,
+                    opts=opts,
+                )
+                if res.get("status") == "success":
+                    return res.get("pil_image") if return_pil else res.get("image")
+        elif path is not None and len(path) > 0:
             # Drag bounding box with padding enclosing all points in the path
             padding = 50
             min_crop = 400  # Minimum crop size so grid labels are never too dense
@@ -2801,6 +2824,7 @@ class PlasmallmDriverService(dbus.service.Object):
                 draw_cartesian_overlay=True,
                 preloaded_img=preloaded_img,
                 zoom=zoom,
+                opts=opts,
             )
             if res.get("status") == "success":
                 return res.get("pil_image") if return_pil else res.get("image")
@@ -2845,6 +2869,7 @@ class PlasmallmDriverService(dbus.service.Object):
                 draw_cartesian_overlay=True,
                 preloaded_img=preloaded_img,
                 zoom=zoom,
+                opts=opts,
             )
             if res.get("status") == "success":
                 return res.get("pil_image") if return_pil else res.get("image")
@@ -2855,6 +2880,7 @@ class PlasmallmDriverService(dbus.service.Object):
             draw_target=draw_target,
             draw_drag=draw_drag,
             preloaded_img=preloaded_img,
+            opts=opts,
         )
         if res.get("status") == "success":
             img_data = res.get("image")
@@ -2864,40 +2890,131 @@ class PlasmallmDriverService(dbus.service.Object):
 
         return None
 
-    def _save_pil_to_file(self, img: Image.Image, filepath: str) -> bool:
-        """Save a PIL image to a specific filepath on disk."""
+    def _capture_meta(self, opts) -> dict:
+        """Response fields describing how an image was encoded and cropped."""
+        meta = {"image_format": opts.fmt}
+        if opts.crop:
+            meta["crop_bounds"] = dict(opts.crop)
+        return meta
+
+    def _total_scale(self, opts) -> float:
+        """Resize factor for a physical-pixel capture: logical pixels times opts.scale, or raw physical when native_dpi."""
+        if opts.native_dpi:
+            return opts.scale
+        scale_factor = getattr(self.portal, "scale_factor", 1.0)
+        dpi_scale_multiplier = 1.0 / scale_factor if scale_factor > 0 else 1.0
+        return dpi_scale_multiplier * opts.scale
+
+    def _resize_for_opts(self, img: Image.Image, opts) -> Image.Image:
+        total_scale = self._total_scale(opts)
+        if abs(total_scale - 1.0) < 1e-6:
+            return img
+        w, h = img.size
+        return img.resize(
+            (max(1, int(w * total_scale)), max(1, int(h * total_scale))),
+            Image.Resampling.LANCZOS,
+        )
+
+    def _logical_crop_rect(self, crop: dict) -> Tuple[int, int, int, int]:
+        """Convert a context-normalized crop to a logical-pixel (x, y, w, h) rect."""
+        geom = self._get_operating_context_geometry() if self.operating_context_uuid else None
+        if geom:
+            bx, by = float(geom["x"]), float(geom["y"])
+            bw, bh = float(geom["width"]), float(geom["height"])
+        else:
+            bx, by = 0.0, 0.0
+            bw, bh = float(self.portal.width), float(self.portal.height)
+        x = bx + crop["nx"] / 1000.0 * bw
+        y = by + crop["ny"] / 1000.0 * bh
+        return (
+            int(x),
+            int(y),
+            int(crop["nw"] / 1000.0 * bw),
+            int(crop["nh"] / 1000.0 * bh),
+        )
+
+    def _crop_to_context_fraction(self, img: Image.Image, crop: dict, from_context: bool = False) -> Image.Image:
+        """Crop *img* to a context-normalized sub-rectangle.
+
+        With from_context=False, *img* already covers exactly the operating context
+        (or the whole screen), so the crop is a plain fraction of it. With
+        from_context=True, *img* is a full-screen frame and the context rect is
+        applied first.
+        """
+        img_w, img_h = img.size
+        if from_context:
+            x, y, w, h = self._logical_crop_rect(crop)
+            sx = img_w / max(1.0, float(self.portal.width))
+            sy = img_h / max(1.0, float(self.portal.height))
+            box = (int(x * sx), int(y * sy), int((x + w) * sx), int((y + h) * sy))
+        else:
+            box = (
+                int(crop["nx"] / 1000.0 * img_w),
+                int(crop["ny"] / 1000.0 * img_h),
+                int((crop["nx"] + crop["nw"]) / 1000.0 * img_w),
+                int((crop["ny"] + crop["nh"]) / 1000.0 * img_h),
+            )
+        box = (
+            max(0, min(img_w, box[0])),
+            max(0, min(img_h, box[1])),
+            max(0, min(img_w, box[2])),
+            max(0, min(img_h, box[3])),
+        )
+        if box[2] <= box[0] or box[3] <= box[1]:
+            raise ValueError("crop is empty at this image size")
+        return img.crop(box)
+
+    def _save_pil_to_file(
+        self, img: Image.Image, filepath: str, fmt: str = "jpeg", quality: int = 85
+    ) -> Optional[str]:
+        """Save a PIL image under a safe path; return the path actually written, or None."""
         try:
-            parent = os.path.dirname(filepath)
+            extra_roots = []
+            if os.environ.get("XDG_DATA_HOME"):
+                extra_roots.append(os.environ["XDG_DATA_HOME"])
+            target = resolve_safe_save_path(filepath, fmt, extra_roots=extra_roots)
+            parent = os.path.dirname(target)
             if parent:
                 os.makedirs(parent, exist_ok=True)
-            img.convert("RGB").save(filepath, format="JPEG", quality=85)
-            return True
+            if fmt == "png":
+                img.save(target, format="PNG")
+            else:
+                img.convert("RGB").save(target, format="JPEG", quality=quality)
+            return target
         except Exception as e:
             print(f"[DesktopDriver] Error saving image directly to {filepath}: {e}")
-            return False
+            return None
 
-    def _pil_to_b64(self, img: Optional[Image.Image]) -> Optional[str]:
-        """Encode a PIL image to a base64 JPEG string."""
+    def _pil_to_b64(
+        self, img: Optional[Image.Image], fmt: str = "jpeg", quality: int = 85
+    ) -> Optional[str]:
+        """Encode a PIL image to a base64 JPEG (or PNG) string."""
         if img is None:
             return None
         buffered = io.BytesIO()
-        img.convert("RGB").save(buffered, format="JPEG", quality=85)
+        if fmt == "png":
+            img.save(buffered, format="PNG")
+        else:
+            img.convert("RGB").save(buffered, format="JPEG", quality=quality)
         return base64.b64encode(buffered.getvalue()).decode("utf-8")
 
     def _encode_confirmation_pair(
-        self, img_before: Optional[Image.Image], img_after: Optional[Image.Image], save_paths: Optional[List[str]] = None
+        self, img_before: Optional[Image.Image], img_after: Optional[Image.Image], save_paths: Optional[List[str]] = None, opts=None
     ) -> List[str]:
         """Return a list of confirmation paths or base64 strings [before, after]."""
+        opts = opts or parse_capture_options({})
+        quality = opts.quality_or(85)
         result = []
         imgs = [img_before, img_after]
         for i, img in enumerate(imgs):
             if img is None:
                 continue
             if save_paths and i < len(save_paths) and save_paths[i]:
-                if self._save_pil_to_file(img, save_paths[i]):
-                    result.append(save_paths[i])
+                saved = self._save_pil_to_file(img, save_paths[i], opts.fmt, quality)
+                if saved:
+                    result.append(saved)
                     continue
-            b = self._pil_to_b64(img)
+            b = self._pil_to_b64(img, opts.fmt, quality)
             if b:
                 result.append(b)
         return result
@@ -2935,9 +3052,11 @@ class PlasmallmDriverService(dbus.service.Object):
         return None
 
     def _encode_confirmation_triple(
-        self, img_before: Optional[Image.Image], img_after: Optional[Image.Image], img_full: Optional[Image.Image], save_paths: Optional[List[str]] = None
+        self, img_before: Optional[Image.Image], img_after: Optional[Image.Image], img_full: Optional[Image.Image], save_paths: Optional[List[str]] = None, opts=None
     ) -> List[str]:
         """Return a list of confirmation paths or base64 strings [before, after, full]."""
+        opts = opts or parse_capture_options({})
+        quality = opts.quality_or(85)
         result = []
         imgs = [img_before, img_after, img_full]
         for i, img in enumerate(imgs):
@@ -2945,10 +3064,11 @@ class PlasmallmDriverService(dbus.service.Object):
                 result.append("")
                 continue
             if save_paths and i < len(save_paths) and save_paths[i]:
-                if self._save_pil_to_file(img, save_paths[i]):
-                    result.append(save_paths[i])
+                saved = self._save_pil_to_file(img, save_paths[i], opts.fmt, quality)
+                if saved:
+                    result.append(saved)
                     continue
-            result.append(self._pil_to_b64(img) or "")
+            result.append(self._pil_to_b64(img, opts.fmt, quality) or "")
         return result
 
     def execute_command_impl(self, method, params):
@@ -2961,9 +3081,10 @@ class PlasmallmDriverService(dbus.service.Object):
                 button = int(params.get("button", 1))
                 clicks = int(params.get("clicks", 1))
                 zoom = str(params.get("zoom", "broad")).lower()
+                opts = parse_capture_options(params, default_settle_ms=500)
                 modifiers = params.get("modifiers")
                 res = self.portal.click(x, y, button, clicks, modifiers=modifiers)
-                time.sleep(0.5)
+                time.sleep(opts.settle_ms / 1000.0)
                 img_raw_after = self._capture_raw_screenshot() if res else None
                 crop_x = x if x is not None else (self.portal.current_x if self.portal.current_x is not None else self.portal.width / 2.0)
                 crop_y = y if y is not None else (self.portal.current_y if self.portal.current_y is not None else self.portal.height / 2.0)
@@ -2979,6 +3100,7 @@ class PlasmallmDriverService(dbus.service.Object):
                         draw_grid=True,
                         preloaded_img=img_raw_after,
                         zoom=zoom,
+                        opts=opts,
                     )
                     if res
                     else None
@@ -2988,15 +3110,17 @@ class PlasmallmDriverService(dbus.service.Object):
                     "status": "success",
                     "result": res,
                     "images": self._encode_confirmation_pair(
-                        img_after, img_full, save_paths=params.get("save_paths") if params else None
+                        img_after, img_full, save_paths=params.get("save_paths") if params else None, opts=opts
                     ),
+                    **self._capture_meta(opts),
                 }
 
             elif method in ("move", "move_mouse"):
                 x, y = self.resolve_normalized_point(params, "nx", "ny")
                 zoom = str(params.get("zoom", "broad")).lower()
+                opts = parse_capture_options(params, default_settle_ms=150)
                 res = self.portal.move_mouse(x, y)
-                time.sleep(0.15)
+                time.sleep(opts.settle_ms / 1000.0)
                 img_raw_after = self._capture_raw_screenshot() if res else None
                 img_after = (
                     self._get_confirmation_crop(
@@ -3010,6 +3134,7 @@ class PlasmallmDriverService(dbus.service.Object):
                         draw_grid=True,
                         preloaded_img=img_raw_after,
                         zoom=zoom,
+                        opts=opts,
                     )
                     if res
                     else None
@@ -3019,8 +3144,9 @@ class PlasmallmDriverService(dbus.service.Object):
                     "status": "success",
                     "result": res,
                     "images": self._encode_confirmation_pair(
-                        img_after, img_full, save_paths=params.get("save_paths") if params else None
+                        img_after, img_full, save_paths=params.get("save_paths") if params else None, opts=opts
                     ),
+                    **self._capture_meta(opts),
                 }
 
             elif method == "drag":
@@ -3058,10 +3184,11 @@ class PlasmallmDriverService(dbus.service.Object):
                 button = int(params.get("button", 1))
                 interpolation = str(params.get("interpolation", "linear"))
                 zoom = str(params.get("zoom", "broad")).lower()
+                opts = parse_capture_options(params, default_settle_ms=500)
                 modifiers = params.get("modifiers")
 
                 res = self.portal.drag(resolved_path, button, interpolation, modifiers=modifiers)
-                time.sleep(0.5)
+                time.sleep(opts.settle_ms / 1000.0)
                 img_raw_after = self._capture_raw_screenshot() if res else None
                 img_after = (
                     self._get_confirmation_crop(
@@ -3073,6 +3200,7 @@ class PlasmallmDriverService(dbus.service.Object):
                         draw_grid=True,
                         preloaded_img=img_raw_after,
                         zoom=zoom,
+                        opts=opts,
                     )
                     if res
                     else None
@@ -3082,8 +3210,9 @@ class PlasmallmDriverService(dbus.service.Object):
                     "status": "success",
                     "result": res,
                     "images": self._encode_confirmation_pair(
-                        img_after, img_full, save_paths=params.get("save_paths") if params else None
+                        img_after, img_full, save_paths=params.get("save_paths") if params else None, opts=opts
                     ),
+                    **self._capture_meta(opts),
                 }
 
             elif method == "fill_text":
@@ -3092,6 +3221,7 @@ class PlasmallmDriverService(dbus.service.Object):
                 else:
                     x, y = None, None
                 zoom = str(params.get("zoom", "broad")).lower()
+                opts = parse_capture_options(params, default_settle_ms=500)
 
                 # Emulate Left Click at (x, y) or current pointer position
                 click_res = self.portal.click(x, y, 1)
@@ -3118,7 +3248,7 @@ class PlasmallmDriverService(dbus.service.Object):
                 if not type_res:
                     return {"status": "error", "message": "Failed to input text"}
 
-                time.sleep(0.5)
+                time.sleep(opts.settle_ms / 1000.0)
                 img_raw_after = self._capture_raw_screenshot()
                 crop_x = x if x is not None else (self.portal.current_x if self.portal.current_x is not None else self.portal.width / 2.0)
                 crop_y = y if y is not None else (self.portal.current_y if self.portal.current_y is not None else self.portal.height / 2.0)
@@ -3132,21 +3262,24 @@ class PlasmallmDriverService(dbus.service.Object):
                     draw_grid=True,
                     preloaded_img=img_raw_after,
                     zoom=zoom,
+                    opts=opts,
                 )
                 img_full = None
                 return {
                     "status": "success",
                     "result": True,
                     "images": self._encode_confirmation_pair(
-                        img_after, img_full, save_paths=params.get("save_paths") if params else None
+                        img_after, img_full, save_paths=params.get("save_paths") if params else None, opts=opts
                     ),
+                    **self._capture_meta(opts),
                 }
 
             elif method == "input_text":
                 text = str(params.get("text", ""))
                 zoom = str(params.get("zoom", "broad")).lower()
+                opts = parse_capture_options(params, default_settle_ms=500)
                 res = self.portal.input_text(text)
-                time.sleep(0.5)
+                time.sleep(opts.settle_ms / 1000.0)
                 img_raw_after = self._capture_raw_screenshot() if res else None
                 img_after = (
                     self._get_confirmation_crop(
@@ -3157,6 +3290,7 @@ class PlasmallmDriverService(dbus.service.Object):
                         draw_grid=True,
                         preloaded_img=img_raw_after,
                         zoom=zoom,
+                        opts=opts,
                     )
                     if res
                     else None
@@ -3166,15 +3300,17 @@ class PlasmallmDriverService(dbus.service.Object):
                     "status": "success",
                     "result": res,
                     "images": self._encode_confirmation_pair(
-                        img_after, img_full, save_paths=params.get("save_paths") if params else None
+                        img_after, img_full, save_paths=params.get("save_paths") if params else None, opts=opts
                     ),
+                    **self._capture_meta(opts),
                 }
 
             elif method == "press_key":
                 key = str(params.get("key", ""))
                 zoom = str(params.get("zoom", "broad")).lower()
+                opts = parse_capture_options(params, default_settle_ms=500)
                 res = self.portal.press_key(key)
-                time.sleep(0.5)
+                time.sleep(opts.settle_ms / 1000.0)
                 img_raw_after = self._capture_raw_screenshot() if res else None
                 img_after = (
                     self._get_confirmation_crop(
@@ -3185,6 +3321,7 @@ class PlasmallmDriverService(dbus.service.Object):
                         draw_grid=True,
                         preloaded_img=img_raw_after,
                         zoom=zoom,
+                        opts=opts,
                     )
                     if res
                     else None
@@ -3194,11 +3331,15 @@ class PlasmallmDriverService(dbus.service.Object):
                     "status": "success",
                     "result": res,
                     "images": self._encode_confirmation_pair(
-                        img_after, img_full, save_paths=params.get("save_paths") if params else None
+                        img_after, img_full, save_paths=params.get("save_paths") if params else None, opts=opts
                     ),
+                    **self._capture_meta(opts),
                 }
 
             elif method == "get_desktop_state":
+                opts = parse_capture_options(params, default_settle_ms=0)
+                if opts.settle_ms > 0:
+                    time.sleep(opts.settle_ms / 1000.0)
                 geom = None
                 if self.operating_context_uuid:
                     geom = self._get_operating_context_geometry()
@@ -3222,7 +3363,8 @@ class PlasmallmDriverService(dbus.service.Object):
                     except Exception:
                         font = ImageFont.load_default()
 
-                    for win in windows_list:
+                    # Badges are positioned for the full frame, so a crop or draw_badges=false skips them.
+                    for win in (windows_list if opts.draw_badges and not opts.crop else []):
                         if win.get("minimized") or not win.get("on_current_desktop"):
                             continue
                         if self.operating_context_uuid and win["uuid"] != self.window_uuid_map.get(self.operating_context_uuid, ""):
@@ -3270,25 +3412,19 @@ class PlasmallmDriverService(dbus.service.Object):
 
                     if x2 > x1 and y2 > y1:
                         img = img.crop((x1, y1, x2, y2))
-                scale_factor = getattr(self.portal, "scale_factor", 1.0)
-                if scale_factor > 0:
-                    dpi_scale_multiplier = 1.0 / scale_factor
-                else:
-                    dpi_scale_multiplier = 1.0
-                total_scale = dpi_scale_multiplier * 0.5
-                
-                orig_w, orig_h = img.size
-                new_w = max(1, int(orig_w * total_scale))
-                new_h = max(1, int(orig_h * total_scale))
-                img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+                if opts.crop:
+                    # img now covers the operating context (or the whole screen).
+                    img = self._crop_to_context_fraction(img, opts.crop)
+                img = self._resize_for_opts(img, opts)
 
                 save_path = params.get("save_path") if params else None
                 img_response = ""
                 if save_path:
-                    if self._save_pil_to_file(img, save_path):
-                        img_response = save_path
-                else:
-                    img_response = self._pil_to_b64(img)
+                    saved = self._save_pil_to_file(img, save_path, opts.fmt, opts.quality_or(85))
+                    if saved:
+                        img_response = saved
+                if not img_response:
+                    img_response = self._pil_to_b64(img, opts.fmt, opts.quality_or(85))
 
                 include_tree = bool(params.get("include_tree", True))
                 accessibility_tree = []
@@ -3303,7 +3439,8 @@ class PlasmallmDriverService(dbus.service.Object):
                     "image": img_response,
                     "windows": windows_list,
                     "accessibility_tree": accessibility_tree,
-                    "operating_context_uuid": simple_context_uuid
+                    "operating_context_uuid": simple_context_uuid,
+                    **self._capture_meta(opts),
                 }
 
             elif method == "set_operating_context":
@@ -3331,11 +3468,14 @@ class PlasmallmDriverService(dbus.service.Object):
             elif method == "scroll":
                 direction = str(params.get("direction", "down")).lower()
                 amount = int(params.get("amount", 1))
+                opts = parse_capture_options(params, default_settle_ms=0)
                 if "nx" in params and "ny" in params:
                     x, y = self.resolve_normalized_point(params, "nx", "ny")
                     self.portal.move_mouse(x, y)
                     time.sleep(0.1)
                 res = self.portal.scroll(direction, amount)
+                if opts.settle_ms > 0:
+                    time.sleep(opts.settle_ms / 1000.0)
                 return {"status": "success", "result": res}
 
             elif method == "apply_window_action":
