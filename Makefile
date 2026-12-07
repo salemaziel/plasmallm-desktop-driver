@@ -14,9 +14,11 @@ check:
 
 INSTALL_PY_FILES := \
 	plasmallm-desktop-driver.py \
+	plasmallm_driver_helpers.py \
 	plasmallm-auth-dialog.py \
 	plasmallm-indicator.py \
 	plasmallm-a11y-helper.py \
+	plasmallm-cli.py \
 	test/plasmallm-test-applet.py
 
 install:
@@ -29,7 +31,10 @@ install:
 	         $(DESTDIR)$(PREFIX)/plasmallm-auth-dialog.py \
 	         $(DESTDIR)$(PREFIX)/plasmallm-indicator.py \
 	         $(DESTDIR)$(PREFIX)/plasmallm-a11y-helper.py \
+	         $(DESTDIR)$(PREFIX)/plasmallm-cli.py \
 	         $(DESTDIR)$(PREFIX)/check_deps.sh
+	@install -d $(DESTDIR)/usr/bin
+	@ln -sf $(PREFIX)/plasmallm-cli.py $(DESTDIR)/usr/bin/plasmallm-cli
 	@install -d $(DESTDIR)/usr/lib/systemd/user
 	@cat packaging/systemd/plasmallm-desktop-driver.service | \
 		sed "s|/opt/plasmallm-desktop-driver|$(PREFIX)|" > \
@@ -52,17 +57,21 @@ install-user:
 	fi; \
 	cat packaging/systemd/plasmallm-desktop-driver.service | \
 		sed "s|ExecStart=.*|ExecStart=$$PYTHON_EXEC -u $(PWD)/plasmallm-desktop-driver.py|" > \
-		$(HOME)/.config/systemd/user/plasmallm-desktop-driver.service
-	@systemctl --user daemon-reload
-	@mkdir -p $(HOME)/.local/share/applications
-	@cat packaging/com.joshuaroman.plasmallm.DesktopDriver.desktop | \
+		$(HOME)/.config/systemd/user/plasmallm-desktop-driver.service; \
+	mkdir -p $(HOME)/.local/share/applications; \
+	cat packaging/com.joshuaroman.plasmallm.DesktopDriver.desktop | \
 		sed "s|EXEC_PATH|$$PYTHON_EXEC $(PWD)/plasmallm-desktop-driver.py|" > \
 		$(HOME)/.local/share/applications/com.joshuaroman.plasmallm.DesktopDriver.desktop
+	@mkdir -p $(HOME)/.local/bin
+	@ln -sf $(PWD)/plasmallm-cli.py $(HOME)/.local/bin/plasmallm-cli
+	@systemctl --user daemon-reload
 	@chmod 644 $(HOME)/.local/share/applications/com.joshuaroman.plasmallm.DesktopDriver.desktop
 	@echo "User installation complete. Scripts will run from $(PWD)."
 
 package-version:
-	@CURRENT_VERSION=$$($(GET_VERSION)); \
+	@set -e; \
+	CURRENT_VERSION=$$($(GET_VERSION)); \
+	test -n "$$CURRENT_VERSION"; \
 	if [ -n "$(VERSION)" ]; then \
 		NEW_VERSION="$(VERSION)"; \
 	elif [ -t 0 ]; then \
@@ -76,7 +85,9 @@ package-version:
 	fi
 
 deb: package-version
-	@CURRENT_VERSION=$$($(GET_VERSION)); \
+	@set -e; \
+	CURRENT_VERSION=$$($(GET_VERSION)); \
+	test -n "$$CURRENT_VERSION"; \
 	DEB_DIR=build/deb/fakeroot; \
 	echo "Building Debian package (version $$CURRENT_VERSION)..."; \
 	rm -rf build/deb; \
@@ -88,6 +99,7 @@ deb: package-version
 	echo "Priority: optional" >> $$DEB_DIR/DEBIAN/control; \
 	echo "Architecture: all" >> $$DEB_DIR/DEBIAN/control; \
 	echo "Depends: python3, python3-dbus, python3-gi, python3-pyside6 | python3-pyqt6, python3-pillow, gstreamer1.0-tools, gstreamer1.0-pipewire" >> $$DEB_DIR/DEBIAN/control; \
+	echo "Recommends: wl-clipboard" >> $$DEB_DIR/DEBIAN/control; \
 	echo "Maintainer: Joshua Roman <jeroman1192@gmail.com>" >> $$DEB_DIR/DEBIAN/control; \
 	echo "Description: General-purpose LLM desktop automation driver daemon" >> $$DEB_DIR/DEBIAN/control; \
 	echo " Companion driver daemon for general-purpose LLM desktop automation and the PlasmaLLM KDE widget." >> $$DEB_DIR/DEBIAN/control; \
@@ -95,16 +107,18 @@ deb: package-version
 	echo "Created build/plasmallm-desktop-driver_$$CURRENT_VERSION\_all.deb"
 
 rpm: package-version
-	@CURRENT_VERSION=$$($(GET_VERSION)); \
-	RPM_DIR=$$(pwd)/build/rpm; \
+	@set -e; \
+	CURRENT_VERSION=$$($(GET_VERSION)); \
+	test -n "$$CURRENT_VERSION"; \
+	RPM_DIR="$(CURDIR)/build/rpm"; \
 	echo "Building RPM package (version $$CURRENT_VERSION)..."; \
 	rm -rf build/rpm; \
-	mkdir -p $$RPM_DIR/{BUILD,RPMS,SOURCES,SPECS,SRPMS}; \
+	mkdir -p "$$RPM_DIR/BUILD" "$$RPM_DIR/RPMS" "$$RPM_DIR/SOURCES" "$$RPM_DIR/SPECS" "$$RPM_DIR/SRPMS"; \
 	TARBALL=plasmallm-desktop-driver-$$CURRENT_VERSION.tar.gz; \
-	tar -czf $$RPM_DIR/SOURCES/$$TARBALL --transform "s|^|plasmallm-desktop-driver-$$CURRENT_VERSION/|" --exclude=build --exclude=.git --exclude=.venv --exclude=.ruff_cache --exclude=__pycache__ --exclude=reference --exclude=.antigravitycli *; \
+	tar -czf "$$RPM_DIR/SOURCES/$$TARBALL" --transform "s|^|plasmallm-desktop-driver-$$CURRENT_VERSION/|" --exclude=build --exclude=.git --exclude=.venv --exclude=.ruff_cache --exclude=__pycache__ --exclude=reference --exclude=.antigravitycli *; \
 	rpmbuild --define "_topdir $$RPM_DIR" -ba $(SPEC_FILE); \
-	cp $$RPM_DIR/RPMS/noarch/*.rpm build/; \
-	cp $$RPM_DIR/SRPMS/*.rpm build/; \
+	cp "$$RPM_DIR"/RPMS/noarch/*.rpm build/; \
+	cp "$$RPM_DIR"/SRPMS/*.rpm build/; \
 	echo "Created RPMs in build/"
 
 clean:

@@ -8,6 +8,9 @@ Companion daemon for plasmallm KDE widget.
 Handles Wayland input injection and screenshot capabilities over D-Bus.
 """
 
+from collections import deque
+from dataclasses import dataclass
+import hashlib
 import sys
 import os
 import uuid
@@ -22,8 +25,17 @@ import random
 import signal
 import argparse
 import queue
+import re
 import tempfile
-from typing import Optional, Tuple, List
+from typing import Callable, Dict, List, Optional, Set, Tuple, Union
+
+from plasmallm_driver_helpers import (
+    CooldownTracker,
+    caller_has_program_file,
+    parse_capture_options,
+    parse_interpreter_script,
+    resolve_safe_save_path,
+)
 
 try:
     import dbus
@@ -80,21 +92,28 @@ A11Y_TREE_TIMEOUT = 15.0
 A11Y_BACKOFF_SECONDS = 60.0
 
 _a11y_lock = threading.Lock()
-_a11y_retry_after = 0.0
+# Per-mode deadlines: a hung "focus" query must not suppress "tree" queries.
+_a11y_retry_after = {"focus": 0.0, "tree": 0.0}
+_a11y_last_reason = {"focus": "", "tree": ""}
 
 
-def _a11y_backoff(reason: str) -> None:
-    global _a11y_retry_after
+def _a11y_backoff(reason: str, modes: Tuple[str, ...]) -> None:
+    deadline = time.monotonic() + A11Y_BACKOFF_SECONDS
     with _a11y_lock:
-        _a11y_retry_after = time.monotonic() + A11Y_BACKOFF_SECONDS
+        for m in modes:
+            _a11y_retry_after[m] = deadline
+            _a11y_last_reason[m] = reason
     print(
-        f"[A11y] {reason}; suspending accessibility queries for "
+        f"[A11y] {reason}; suspending {'/'.join(modes)} accessibility queries for "
         f"{int(A11Y_BACKOFF_SECONDS)}s"
     )
 
 
-def run_a11y_helper(mode: str, request: dict, timeout: float) -> Optional[dict]:
+def run_a11y_helper(mode: str, request: dict, timeout: float) -> Tuple[Optional[dict], str]:
     """Run one AT-SPI query in a throwaway subprocess.
+
+    Returns (data, error_reason).  data is the helper's response dict when the
+    query succeeded, otherwise None with a short human-readable reason.
 
     libatspi holds unsynchronised global state and ties its accessibility-bus
     connection to the GMainContext live at initialisation.  The daemon runs a
@@ -107,17 +126,25 @@ def run_a11y_helper(mode: str, request: dict, timeout: float) -> Optional[dict]:
     daemon would also lose the portal screen-cast session, which cannot be
     restored without prompting the user for consent again.
     """
-    def record_failure(reason: str) -> None:
-        if mode != "probe":
-            _a11y_backoff(reason)
+    def fail(reason: str, backoff: Tuple[str, ...] = ()) -> Tuple[None, str]:
+        if mode != "probe" and backoff:
+            _a11y_backoff(reason, backoff)
+        return None, reason
 
-    with _a11y_lock:
-        if time.monotonic() < _a11y_retry_after:
-            return None
+    if mode in _a11y_retry_after:
+        with _a11y_lock:
+            remaining = _a11y_retry_after[mode] - time.monotonic()
+            last = _a11y_last_reason[mode]
+        if remaining > 0:
+            return None, f"accessibility {mode} queries suspended for {int(remaining)}s after: {last}"
+
+    # A crash or timeout only suspends the mode that failed; a missing
+    # AT-SPI suspends both because no query can succeed.
+    own = (mode,) if mode in _a11y_retry_after else ()
+    both = tuple(_a11y_retry_after)
 
     if not os.path.isfile(A11Y_HELPER_SCRIPT):
-        record_failure(f"helper not found at {A11Y_HELPER_SCRIPT}")
-        return None
+        return fail(f"helper not found at {A11Y_HELPER_SCRIPT}", both)
 
     try:
         proc = subprocess.run(  # nosec B603
@@ -128,33 +155,30 @@ def run_a11y_helper(mode: str, request: dict, timeout: float) -> Optional[dict]:
             timeout=timeout,
         )
     except subprocess.TimeoutExpired:
-        record_failure(f"{mode} query exceeded {timeout:g}s and was killed")
-        return None
+        return fail(f"{mode} query exceeded {timeout:g}s and was killed", own)
     except FileNotFoundError:
-        record_failure(f"helper not found at {A11Y_HELPER_SCRIPT}")
-        return None
+        return fail(f"helper not found at {A11Y_HELPER_SCRIPT}", both)
     except Exception as e:
-        record_failure(f"could not spawn {mode} query helper: {e}")
-        return None
+        return fail(f"could not spawn {mode} query helper: {e}", own)
 
     stderr = (proc.stderr or "").strip()
 
     if proc.returncode < 0:
         # Negative return code means the child died on a signal.  This is the
         # failure the isolation exists for: report it and keep serving.
-        record_failure(
-            f"{mode} query helper terminated by signal {-proc.returncode} "
-            "(the daemon is unaffected)"
-        )
         if stderr:
             print(f"[A11y] helper stderr: {stderr}")
-        return None
+        return fail(
+            f"{mode} query helper terminated by signal {-proc.returncode} "
+            "(the daemon is unaffected)",
+            own,
+        )
 
     if proc.returncode != 0:
         print(f"[A11y] Warning: {mode} query helper exited {proc.returncode}")
         if stderr:
             print(f"[A11y] helper stderr: {stderr}")
-        return None
+        return None, f"{mode} query helper exited {proc.returncode}"
 
     try:
         data = json.loads(proc.stdout)
@@ -162,21 +186,21 @@ def run_a11y_helper(mode: str, request: dict, timeout: float) -> Optional[dict]:
         print(f"[A11y] Warning: unparsable {mode} query response")
         if stderr:
             print(f"[A11y] helper stderr: {stderr}")
-        return None
+        return None, f"unparsable {mode} query response"
 
     status = data.get("status")
     if status == "ok":
-        return data
+        return data, ""
     if status == "unavailable":
-        record_failure(f"AT-SPI unavailable: {data.get('message', 'unknown reason')}")
-        return None
+        return fail(f"AT-SPI unavailable: {data.get('message', 'unknown reason')}", both)
 
-    print(f"[A11y] Warning: {mode} query failed: {data.get('message', 'unknown error')}")
-    return None
+    message = data.get("message", "unknown error")
+    print(f"[A11y] Warning: {mode} query failed: {message}")
+    return None, f"{mode} query failed: {message}"
 
 
 def get_focused_accessibility_element() -> Optional[dict]:
-    data = run_a11y_helper("focus", {}, A11Y_FOCUS_TIMEOUT)
+    data, _reason = run_a11y_helper("focus", {}, A11Y_FOCUS_TIMEOUT)
     if not data:
         return None
     return data.get("focused_item")
@@ -277,33 +301,108 @@ class PortalRemoteDesktop:
         self.height = 1080
         self.scale_factor = 1.0
         self.pending_callback = None
+        self.negotiating = False
+        self._negotiation_timeout = None
+        self._portal_request = None
+        self._owner_received_at = None
+        self._waiting_for_share = False
+        self._expected_session_handle = None
         self.current_x = None
         self.current_y = None
 
-    def start(self, on_ready_callback):
+    def start(self, on_ready_callback, received_at):
+        self.negotiating = True
         self.pending_callback = on_ready_callback
+        self._owner_received_at = received_at
         self.create_session()
 
+    def attach(self, on_ready_callback, received_at):
+        self.pending_callback = on_ready_callback
+        self._owner_received_at = received_at
+        self._arm_step_deadline()
+
+    def detach(self):
+        if self._owner_received_at is not None:
+            self.pending_callback = None
+            self._owner_received_at = None
+            self._arm_deadline(10)
+
+    def _arm_step_deadline(self):
+        if self._owner_received_at is not None:
+            seconds = 10
+            if self._waiting_for_share:
+                seconds = max(30, 85 - (time.monotonic() - self._owner_received_at))
+            self._arm_deadline(seconds)
+
+    def _arm_deadline(self, seconds):
+        if self._negotiation_timeout is not None:
+            GLib.source_remove(self._negotiation_timeout)
+        self._negotiation_timeout = GLib.timeout_add(
+            int(seconds * 1000), self._on_negotiation_timeout
+        )
+
+    def _on_negotiation_timeout(self):
+        self._negotiation_timeout = None
+        print("[Portal] Negotiation timed out.")
+        self.close()
+        return False
+
+    def _finish_negotiation(self, ok, reason=""):
+        self.negotiating = False
+        self._portal_request = None
+        self._owner_received_at = None
+        self._waiting_for_share = False
+        if self._negotiation_timeout is not None:
+            GLib.source_remove(self._negotiation_timeout)
+            self._negotiation_timeout = None
+        callback = self.pending_callback
+        self.pending_callback = None
+        if callback:
+            callback(ok, reason)
+
+    def _request(self, method, args, path_attr, receiver, waits_for_share=False):
+        request = self._portal_request = object()
+        self._waiting_for_share = waits_for_share
+        self._arm_step_deadline()
+
+        def on_request_path(path):
+            if self._portal_request is not request:
+                return
+            try:
+                setattr(self, path_attr, path)
+                self.bus.add_signal_receiver(
+                    receiver, signal_name="Response",
+                    dbus_interface="org.freedesktop.portal.Request", path=path,
+                )
+            except Exception as exc:
+                on_error(exc)
+
+        def on_error(exc):
+            if self._portal_request is request:
+                print(f"[Portal] Request {path_attr} failed: {exc}")
+                self.close()
+
+        try:
+            method(*args, reply_handler=on_request_path, error_handler=on_error)
+        except Exception as exc:
+            on_error(exc)
+
     def create_session(self):
-        token = str(uuid.uuid4()).replace("-", "")
+        token = uuid.uuid4().hex
+        session_token = f"plm_sess_{token}"
+        sender = self.bus.get_unique_name().lstrip(":").replace(".", "_")
+        self._expected_session_handle = (
+            f"/org/freedesktop/portal/desktop/session/{sender}/{session_token}"
+        )
         options = {
-            "session_handle_token": dbus.String(f"plm_sess_{token}", variant_level=1),
+            "session_handle_token": dbus.String(session_token, variant_level=1),
             "handle_token": dbus.String(f"plm_req_{token}", variant_level=1),
         }
 
-        try:
-            req_path = self.remote_desktop.CreateSession(options)
-            self._req_path_create = req_path
-            self.bus.add_signal_receiver(
-                self.on_create_session_response,
-                signal_name="Response",
-                dbus_interface="org.freedesktop.portal.Request",
-                path=req_path,
-            )
-        except Exception as e:
-            print("[Portal] Error calling CreateSession:", e)
-            if self.pending_callback:
-                self.pending_callback(False)
+        self._request(
+            self.remote_desktop.CreateSession, (options,),
+            "_req_path_create", self.on_create_session_response,
+        )
 
     def on_create_session_response(self, response_code, results):
         if hasattr(self, "_req_path_create") and self._req_path_create:
@@ -319,18 +418,19 @@ class PortalRemoteDesktop:
                 print(
                     f"[Portal] Failed to create session. Response code: {response_code}"
                 )
-                self.close()
-                if self.pending_callback:
-                    self.pending_callback(False)
+                self.close(reason="denied" if response_code == 1 else "portal_failed")
                 return
 
             self.session_handle = results.get("session_handle")
+            if not self.session_handle:
+                self.close()
+                return
+            self._expected_session_handle = None
             print(f"[Portal] Created session handle: {self.session_handle}")
             self.select_sources()
         except Exception as e:
             print("[Portal] Error in create session response:", e)
-            if self.pending_callback:
-                self.pending_callback(False)
+            self.close()
 
     def select_sources(self):
         token = str(uuid.uuid4()).replace("-", "")
@@ -340,19 +440,10 @@ class PortalRemoteDesktop:
             "multiple": dbus.Boolean(False, variant_level=1),
         }
 
-        try:
-            req_path = self.screencast.SelectSources(self.session_handle, options)
-            self._req_path_select_sources = req_path
-            self.bus.add_signal_receiver(
-                self.on_select_sources_response,
-                signal_name="Response",
-                dbus_interface="org.freedesktop.portal.Request",
-                path=req_path,
-            )
-        except Exception as e:
-            print("[Portal] Error calling SelectSources:", e)
-            if self.pending_callback:
-                self.pending_callback(False)
+        self._request(
+            self.screencast.SelectSources, (self.session_handle, options),
+            "_req_path_select_sources", self.on_select_sources_response,
+        )
 
     def on_select_sources_response(self, response_code, results):
         if hasattr(self, "_req_path_select_sources") and self._req_path_select_sources:
@@ -368,16 +459,13 @@ class PortalRemoteDesktop:
                 print(
                     f"[Portal] Failed to select sources. Response code: {response_code}"
                 )
-                self.close()
-                if self.pending_callback:
-                    self.pending_callback(False)
+                self.close(reason="denied" if response_code == 1 else "portal_failed")
                 return
 
             self.select_devices()
         except Exception as e:
             print("[Portal] Error in select sources response:", e)
-            if self.pending_callback:
-                self.pending_callback(False)
+            self.close()
 
     def select_devices(self):
         token = str(uuid.uuid4()).replace("-", "")
@@ -386,19 +474,10 @@ class PortalRemoteDesktop:
             "types": dbus.UInt32(3, variant_level=1),  # 1 = Keyboard, 2 = Pointer -> 3
         }
 
-        try:
-            req_path = self.remote_desktop.SelectDevices(self.session_handle, options)
-            self._req_path_select_devices = req_path
-            self.bus.add_signal_receiver(
-                self.on_select_devices_response,
-                signal_name="Response",
-                dbus_interface="org.freedesktop.portal.Request",
-                path=req_path,
-            )
-        except Exception as e:
-            print("[Portal] Error calling SelectDevices:", e)
-            if self.pending_callback:
-                self.pending_callback(False)
+        self._request(
+            self.remote_desktop.SelectDevices, (self.session_handle, options),
+            "_req_path_select_devices", self.on_select_devices_response,
+        )
 
     def on_select_devices_response(self, response_code, results):
         if hasattr(self, "_req_path_select_devices") and self._req_path_select_devices:
@@ -414,34 +493,23 @@ class PortalRemoteDesktop:
                 print(
                     f"[Portal] Failed to select devices. Response code: {response_code}"
                 )
-                self.close()
-                if self.pending_callback:
-                    self.pending_callback(False)
+                self.close(reason="denied" if response_code == 1 else "portal_failed")
                 return
 
             self.start_session()
         except Exception as e:
             print("[Portal] Error in select devices response:", e)
-            if self.pending_callback:
-                self.pending_callback(False)
+            self.close()
 
     def start_session(self):
         token = str(uuid.uuid4()).replace("-", "")
         options = {"handle_token": dbus.String(f"plm_req_{token}", variant_level=1)}
 
-        try:
-            req_path = self.remote_desktop.Start(self.session_handle, "", options)
-            self._req_path_start = req_path
-            self.bus.add_signal_receiver(
-                self.on_start_response,
-                signal_name="Response",
-                dbus_interface="org.freedesktop.portal.Request",
-                path=req_path,
-            )
-        except Exception as e:
-            print("[Portal] Error calling Start:", e)
-            if self.pending_callback:
-                self.pending_callback(False)
+        self._request(
+            self.remote_desktop.Start, (self.session_handle, "", options),
+            "_req_path_start", self.on_start_response,
+            waits_for_share=True,
+        )
 
     def on_start_response(self, response_code, results):
         if hasattr(self, "_req_path_start") and self._req_path_start:
@@ -457,9 +525,7 @@ class PortalRemoteDesktop:
                 print(
                     f"[Portal] Failed to start session. Response code: {response_code}"
                 )
-                self.close()
-                if self.pending_callback:
-                    self.pending_callback(False)
+                self.close(reason="denied" if response_code == 1 else "portal_failed")
                 return
 
             streams = results.get("streams", [])
@@ -468,8 +534,6 @@ class PortalRemoteDesktop:
                     "[Portal] No streams returned. Input coordinates may not map correctly."
                 )
                 self.close()  # Release the portal session handle before signalling failure
-                if self.pending_callback:
-                    self.pending_callback(False)
                 return
 
             first_stream = streams[0]
@@ -496,16 +560,14 @@ class PortalRemoteDesktop:
             )
         except Exception as e:
             print("[Portal] Error in start response:", e)
-            if self.pending_callback:
-                self.pending_callback(False)
+            self.close()
         else:
             print(
                 f"[Portal] Session started successfully! Stream ID: {self.stream_id}, Resolution: {self.width}x{self.height}, Scale Factor: {self.scale_factor}"
             )
-            if self.pending_callback:
-                self.pending_callback(True)
+            self._finish_negotiation(True)
 
-    def close(self):
+    def close(self, wait=False, reason="portal_failed"):
         # Clean up any pending request signal receivers to avoid leaks
         for attr, receiver, sig_name, interface in [
             ("_req_path_create", self.on_create_session_response, "Response", "org.freedesktop.portal.Request"),
@@ -526,20 +588,28 @@ class PortalRemoteDesktop:
                     pass
                 setattr(self, attr, None)
 
-        if self.session_handle:
-            print(f"[Portal] Closing portal session: {self.session_handle}")
+        handle = self.session_handle or self._expected_session_handle
+        self.session_handle = self._expected_session_handle = None
+        if handle:
+            print(f"[Portal] Closing portal session: {handle}")
             try:
                 session_obj = self.bus.get_object(
-                    "org.freedesktop.portal.Desktop", self.session_handle
+                    "org.freedesktop.portal.Desktop", handle, introspect=False
                 )
                 session_iface = dbus.Interface(
                     session_obj, "org.freedesktop.portal.Session"
                 )
-                session_iface.Close()
+                if wait:
+                    session_iface.Close(timeout=1.0)
+                else:
+                    session_iface.Close(
+                        reply_handler=lambda: None,
+                        error_handler=lambda exc: print(f"[Portal] Error closing portal session: {exc}"),
+                    )
             except Exception as e:
                 print("[Portal] Error closing portal session:", e)
-            self.session_handle = None
-            self.stream_id = None
+        self.stream_id = None
+        self._finish_negotiation(False, reason)
 
     def _evaluate_bezier_interpolated_path(
         self, start_x, start_y, end_x, end_y, steps=30
@@ -1094,6 +1164,62 @@ class PortalRemoteDesktop:
             return False
 
 
+@dataclass
+class SessionRequest:
+    token: str
+    pid: str
+    sender: str
+    app_name: str
+    identity: Union[str, Tuple[str, str]]
+    client_token: str
+    callbacks: List[Callable]
+    expected_owner_token: str
+    replaces_app: str
+    replaces_pid: str
+    received_at: float
+    exe_path: str = ""
+    script_path: str = ""
+    exe_deleted: bool = False
+    auth_proc: Optional[subprocess.Popen] = None
+
+
+class _KWinRequest:
+    """One in-flight KWin script call, matched to its reply by req_id."""
+
+    def __init__(self):
+        self.req_id = uuid.uuid4().hex
+        self.event = threading.Event()
+        self.payload = None
+
+
+_UNSET = object()
+
+# Commands that move the pointer or inject input relative to the operating
+# context.  They are rejected while the context is lost or stale.
+POINTER_METHODS = ("click", "move", "move_mouse", "drag", "fill_text", "scroll")
+# Commands that inject no input, so a window list fetched before running them
+# is still accurate for windows_summary afterwards.
+CONFIRMATION_CROP_METHODS = (
+    "click", "move", "move_mouse", "drag", "fill_text", "input_text", "press_key",
+)
+NO_INPUT_METHODS = ("get_desktop_state", "set_operating_context", "reset_context")
+
+# KWin's internalId.toString(): a braced or bare UUID.  Anything else never
+# enters the id maps or a KWin script.
+KWIN_UUID_RE = re.compile(
+    r"^\{?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}?$"
+)
+
+KWIN_DBUS_PREAMBLE = (
+    'function __plasmallm_reply(payload) {\n'
+    '    callDBus("com.joshuaroman.plasmallm.DesktopDriver", '
+    '"/com/joshuaroman/plasmallm/DesktopDriver", '
+    '"com.joshuaroman.plasmallm.DesktopDriver", "ReceiveWindowsInfo", '
+    'JSON.stringify({req_id: __plasmallm_req_id, payload: payload}));\n'
+    '}\n'
+)
+
+
 class PlasmallmDriverService(dbus.service.Object):
     def __init__(self, portal_controller):
         self.portal = portal_controller
@@ -1101,20 +1227,52 @@ class PlasmallmDriverService(dbus.service.Object):
         self.session_pending = False
         self.token = ""
         self.owner_pid = ""
-        self._temp_windows_data = None
+        self._kwin_lock = threading.Lock()
+        self._kwin_pending = None
         self.owner_name = ""
-        self.auth_proc = None
+        self.owner_app_name = ""
+        self.session_started_at = 0
         self.indicator_proc = None
-        self.last_request_time = 0
+        self._owner_request = None
+        self._challenger = None
+        self._pending_start_callbacks: List[Callable] = []
+        self._start_replies = deque()
+        self._start_reply_source = None
+        self._caller_cache = {}
+        self._cooldowns = CooldownTracker()
+        self._auth_threads = []
+        self._reap_threads = []
         self.loop = None
-        self.whitelist = set()
-        self.operating_context_uuid = None
+        self.whitelist: Dict[str, Set[Tuple[str, str]]] = {}
+        # Operating context.  All fields are guarded by context_lock.  Window
+        # queries run only on the worker thread; the GLib main loop (session
+        # stop) resets this state without ever calling KWin.
+        self.context_lock = threading.RLock()
+        self.operating_context_type = "global"  # global | window | region | lost
+        self.operating_context_uuid = None  # real KWin uuid, window contexts only
+        self.operating_context_region = None
+        self.operating_context_geometry = None  # logical px {x, y, width, height}
+        self.operating_context_generation = 0
+        self.operating_context_fingerprint = None
+        self.operating_context_target = None  # pid / class / name / title of the window
         self.window_id_map = {}
         self.window_uuid_map = {}
+        self._cmd_snapshot = _UNSET
+        self._cmd_snapshot_is_post = False
+        self._cmd_query_failed = False
+        self._cmd_context_changed = False
 
         self.command_queue = queue.Queue()
         self.command_lock = threading.Lock()
-        self.session_lock = threading.Lock()
+        self.session_lock = threading.RLock()
+        # Bumped whenever the session owner changes (guarded by session_lock).
+        # A command remembers the epoch it was authorized under and is dropped
+        # if the epoch has moved on.
+        self.session_epoch = 0
+        self._cmd_epoch = None
+        self._cmd_snapshot_malformed = False
+        self._query_malformed = False
+        self._last_crop_bounds = None
         self.worker_thread = threading.Thread(target=self._command_worker, daemon=True)
         self.worker_thread.start()
 
@@ -1149,12 +1307,16 @@ class PlasmallmDriverService(dbus.service.Object):
             sys.exit(1)
 
     def on_name_owner_changed(self, name, old_owner, new_owner):
-        if self.session_active or self.session_pending:
-            if name == self.owner_name and not new_owner:
-                print(
-                    f"[Daemon] Client {name} disconnected from D-Bus. Stopping session."
-                )
-                GLib.idle_add(self.stop_session_impl)
+        if new_owner:
+            return
+        self._caller_cache.pop(name, None)
+        with self.session_lock:
+            owner_left = name == self.owner_name
+            challenger_left = self._challenger and name == self._challenger.sender
+        if challenger_left:
+            self._terminate_process(self._cancel_challenger("stopped"))
+        if owner_left:
+            self.stop_session_impl(reason="client_disconnected")
 
     def set_loop(self, loop):
         self.loop = loop
@@ -1163,11 +1325,41 @@ class PlasmallmDriverService(dbus.service.Object):
     def SessionStatusChanged(self, active):
         print(f"[D-Bus Signal] SessionStatusChanged emitted: {active}")
 
+    @dbus.service.signal("com.joshuaroman.plasmallm.DesktopDriver", signature="bs")
+    def SessionStatusChangedEx(self, active, reason):
+        print(f"[D-Bus Signal] SessionStatusChangedEx emitted: {active}, {reason}")
+
+    def _emit_session_status(self, active, reason):
+        self.SessionStatusChanged(active)
+        self.SessionStatusChangedEx(active, reason)
+
     @dbus.service.method(
-        "com.joshuaroman.plasmallm.DesktopDriver", in_signature="s", out_signature=""
+        "com.joshuaroman.plasmallm.DesktopDriver", in_signature="s", out_signature="",
+        sender_keyword="sender",
     )
-    def ReceiveWindowsInfo(self, data):
-        self._temp_windows_data = str(data)
+    def ReceiveWindowsInfo(self, data, sender=None):
+        # Runs on the GLib main loop: no KWin calls, no waiting.  A reply is
+        # accepted only from KWin's own connection and only if it carries the
+        # req_id of the request in flight.
+        try:
+            kwin_owner = str(self.session_bus.get_name_owner("org.kde.KWin"))
+        except dbus.DBusException as exc:
+            print(f"[Daemon] Ignoring ReceiveWindowsInfo: cannot resolve the KWin owner: {exc}")
+            return
+        if not sender or sender != kwin_owner:
+            print("[Daemon] Ignoring ReceiveWindowsInfo from a sender that is not KWin")
+            return
+        try:
+            msg = json.loads(str(data))
+        except ValueError:
+            print("[Daemon] Ignoring unparsable ReceiveWindowsInfo payload")
+            return
+        pending = self._kwin_pending
+        if not isinstance(msg, dict) or pending is None or msg.get("req_id") != pending.req_id:
+            print("[Daemon] Ignoring ReceiveWindowsInfo reply with no matching request id")
+            return
+        pending.payload = msg.get("payload")
+        pending.event.set()
 
     @dbus.service.method(
         "com.joshuaroman.plasmallm.DesktopDriver", in_signature="", out_signature="b"
@@ -1180,43 +1372,44 @@ class PlasmallmDriverService(dbus.service.Object):
             sys.exit(0)
         return True
 
-    def get_caller_info(self, sender):
-        if not sender:
-            return "Unknown App", ""
+    def _get_caller_pid(self, sender):
+        if sender in self._caller_cache:
+            return self._caller_cache[sender]
         try:
-            bus = self.session_bus
-            dbus_obj = bus.get_object("org.freedesktop.DBus", "/org/freedesktop/DBus")
-            dbus_iface = dbus.Interface(dbus_obj, "org.freedesktop.DBus")
-            pid = int(dbus_iface.GetConnectionUnixProcessID(sender))
+            bus_obj = self.session_bus.get_object("org.freedesktop.DBus", "/org/freedesktop/DBus")
+            iface = dbus.Interface(bus_obj, "org.freedesktop.DBus")
+            pid = str(int(iface.GetConnectionCredentials(sender)["ProcessID"]))
+        except Exception as exc:
+            print(f"[Daemon] Could not resolve caller credentials: {exc}")
+            return ""
+        self._caller_cache[sender] = pid
+        return pid
 
-            cmdline_path = f"/proc/{pid}/cmdline"
-            if os.path.exists(cmdline_path):
-                with open(cmdline_path, "rb") as f:
-                    content = f.read()
-                parts = [
-                    p.decode("utf-8", errors="ignore")
-                    for p in content.split(b"\x00")
-                    if p
-                ]
-                if parts:
-                    binary = os.path.basename(parts[0])
-                    if (binary.startswith("python") or binary == "python3") and len(
-                        parts
-                    ) > 1:
-                        # Skip interpreter options (like -u, -m, etc.) to find the actual script/module name
-                        script_name = None
-                        for part in parts[1:]:
-                            if not part.startswith("-"):
-                                script_name = os.path.basename(part)
-                                break
-                        if script_name:
-                            return script_name, str(pid)
-                        return binary, str(pid)
-                    return binary, str(pid)
-            return f"PID {pid}", str(pid)
-        except Exception as e:
-            print(f"[Daemon] Error getting caller info: {e}")
-            return "Unknown App", ""
+    def get_caller_info(self, sender):
+        pid = self._get_caller_pid(sender)
+        if not pid:
+            return "", "", "", "Unknown App", False
+        proc_dir = f"/proc/{pid}"
+        exe_path = ""
+        exe_deleted = False
+        parts = []
+        cwd = ""
+        try:
+            exe_path = os.readlink(f"{proc_dir}/exe")
+            exe_deleted = exe_path.endswith(" (deleted)")
+            if exe_deleted:
+                exe_path = exe_path[:-len(" (deleted)")]
+        except OSError:
+            pass
+        try:
+            with open(f"{proc_dir}/cmdline", "rb") as cmdline:
+                parts = [os.fsdecode(arg) for arg in cmdline.read().rstrip(b"\0").split(b"\0")]
+            cwd = os.readlink(f"{proc_dir}/cwd")
+        except OSError:
+            pass
+        script_path = parse_interpreter_script(exe_path, parts, cwd)
+        app_name = os.path.basename(script_path or exe_path or (parts[0] if parts else ""))
+        return pid, exe_path, script_path, app_name or f"PID {pid}", exe_deleted
 
     @dbus.service.method(
         "com.joshuaroman.plasmallm.DesktopDriver", in_signature="", out_signature="b"
@@ -1227,367 +1420,569 @@ class PlasmallmDriverService(dbus.service.Object):
         return active
 
     @dbus.service.method(
+        "com.joshuaroman.plasmallm.DesktopDriver", in_signature="", out_signature="bsits"
+    )
+    def GetSessionInfo(self):
+        with self.session_lock:
+            return (
+                self.session_active, self.owner_app_name, int(self.owner_pid or 0),
+                self.session_started_at, self._token_id(self.token),
+            )
+
+    @staticmethod
+    def _token_id(token):
+        return hashlib.sha256(token.encode()).hexdigest()[:12] if token else ""
+
+    @staticmethod
+    def _token_hash(token):
+        return hashlib.sha256(token.encode()).hexdigest() if token else ""
+
+    def _check_whitelist(self, client_token, exe_path, script_path, exe_deleted, pid=""):
+        if not client_token:
+            return False
+        token_hash = self._token_hash(client_token)
+        token_id = self._token_id(client_token)
+        with self.session_lock:
+            allowed = self.whitelist.get(token_hash)
+            if not allowed:
+                return False
+            if exe_deleted:
+                print(
+                    f"[Daemon][Auth] WARNING: Deleted executable presented warm token "
+                    f"(pid={pid}, exe={exe_path!r}, script={script_path!r}, token_id={token_id})"
+                )
+                return False
+            if (
+                not caller_has_program_file(exe_path, script_path)
+                or (exe_path, script_path) not in allowed
+            ):
+                print(
+                    f"[Daemon][Auth] WARNING: Warm token presented by different caller "
+                    f"(pid={pid}, exe={exe_path!r}, script={script_path!r}, token_id={token_id}, "
+                    f"known_count={len(allowed)})"
+                )
+                return False
+            return True
+
+    def _record_whitelist(self, client_token, exe_path, script_path, exe_deleted, pid=""):
+        if not client_token:
+            return False
+        token_id = self._token_id(client_token)
+        if exe_deleted or not caller_has_program_file(exe_path, script_path):
+            print(
+                f"[Daemon][Auth] Refusing to whitelist caller "
+                f"(exe_deleted={exe_deleted}, pid={pid}, exe={exe_path!r}, "
+                f"script={script_path!r}, token_id={token_id})"
+            )
+            return False
+        token_hash = self._token_hash(client_token)
+        with self.session_lock:
+            bucket = self.whitelist.setdefault(token_hash, set())
+            added = (exe_path, script_path) not in bucket
+            bucket.add((exe_path, script_path))
+        if added:
+            print(
+                f"[Daemon][Auth] Whitelisted caller "
+                f"(pid={pid}, exe={exe_path!r}, script={script_path!r}, token_id={token_id})"
+            )
+        return True
+
+    def _busy_detail(self):
+        return {
+            "owner_name": self.owner_app_name,
+            "owner_pid": int(self.owner_pid or 0),
+            "started": self.session_started_at,
+            "pending": self.session_pending,
+        }
+
+    def _resolve_start_callbacks(self, callbacks, ok, token, reason, detail=None):
+        with self.session_lock:
+            if not callbacks:
+                return
+            if ok:
+                detail = {"token_id": self._token_id(token)}
+            args = (ok, token, reason, json.dumps(detail or {}))
+            self._start_replies.extend((callback, args) for callback in callbacks)
+            callbacks.clear()
+            self._schedule_start_replies()
+
+    def _schedule_start_replies(self):
+        if self._start_reply_source is None:
+            self._start_reply_source = GLib.idle_add(self._send_start_replies)
+
+    def _queue_session_status(self, active, reason):
+        self._start_replies.append((self._emit_session_status, (active, reason)))
+        self._schedule_start_replies()
+
+    def _send_start_replies(self):
+        self._start_reply_source = None
+        while self._start_replies:
+            callback, args = self._start_replies.popleft()
+            try:
+                callback(*args)
+            except Exception as exc:
+                print(f"[Daemon] Could not reply to session request: {exc}")
+        return False
+
+    @dbus.service.method(
         "com.joshuaroman.plasmallm.DesktopDriver",
-        in_signature="s",
-        out_signature="bs",
-        sender_keyword="sender",
+        in_signature="s", out_signature="bs", sender_keyword="sender",
         async_callbacks=("callback", "errback"),
     )
     def StartSession(self, client_token, sender=None, callback=None, errback=None):
-        print(f"[D-Bus Method] StartSession called (sender: {sender})")
-        if time.time() - self.last_request_time < 5.0:
-            print("[Daemon] Rate limiting active. Connection request denied.")
-            callback(False, "")
+        def legacy_cb(ok, token, reason, detail):
+            callback(ok, token)
+
+        self._start_session_impl(client_token, False, sender, legacy_cb)
+
+    @dbus.service.method(
+        "com.joshuaroman.plasmallm.DesktopDriver",
+        in_signature="sb", out_signature="bsss", sender_keyword="sender",
+        async_callbacks=("callback", "errback"),
+    )
+    def StartSessionEx(self, client_token, force, sender=None, callback=None, errback=None):
+        self._start_session_impl(client_token, force, sender, callback)
+
+    def _start_session_impl(self, client_token, force, sender, callback):
+        received_at = time.monotonic()
+        callbacks = [callback]
+        pid, exe_path, script_path, app_name, exe_deleted = self.get_caller_info(sender)
+        token_id = self._token_id(client_token) or "none"
+        if not pid:
+            print(f"[Daemon][Auth] Denied session start: missing caller PID (token_id={token_id})")
+            self._resolve_start_callbacks(callbacks, False, "", "denied")
             return
-
-        self.last_request_time = time.time()
-
-        app_name, pid = self.get_caller_info(sender)
-        print(
-            f'[Daemon] Connection request from application: "{app_name}" (PID: {pid})'
-        )
+        identity = (exe_path, script_path) if exe_path else f"pid:{pid}"
 
         with self.session_lock:
-            if self.session_active or self.session_pending:
-                if pid and pid == self.owner_pid:
-                    print(
-                        "[Daemon] Session active or pending from same client PID. Returning existing token."
-                    )
-                    callback(True, self.token)
-                    return
-                else:
-                    print(
-                        f"[Daemon] Active or pending session exists with different PID ({self.owner_pid}). Terminating previous session to allow new connection."
-                    )
-                    old_auth_proc = self.auth_proc
-                    self.auth_proc = None
-                    old_indicator_proc = self.indicator_proc
-                    self.indicator_proc = None
-                    
-                    self.session_active = False
-                    self.session_pending = False
-                    self.token = ""
-                    self.owner_pid = ""
-                    self.owner_name = ""
-                    
-                    if old_auth_proc:
-                        try:
-                            old_auth_proc.terminate()
-                            old_auth_proc.wait(timeout=1.0)
-                        except Exception:
-                            try:
-                                old_auth_proc.kill()
-                            except Exception:
-                                pass
-                    if old_indicator_proc:
-                        try:
-                            old_indicator_proc.terminate()
-                            old_indicator_proc.wait(timeout=1.0)
-                        except Exception:
-                            try:
-                                old_indicator_proc.kill()
-                            except Exception:
-                                pass
-                    self.SessionStatusChanged(False)
-
-            self.token = str(uuid.uuid4())
-            self.session_pending = True
-            self.session_active = False
-            self.owner_pid = pid
-            self.owner_name = sender or ""
-            sess_token = self.token
-
-        def run_auth_and_negotiate():
-            is_whitelisted = False
-            if client_token and client_token in self.whitelist:
-                print(f"[Daemon] Client token '{client_token}' is whitelisted. Bypassing auth dialog.")
-                is_whitelisted = True
-
-            if not is_whitelisted:
-                auth_script = os.path.join(
-                    os.path.dirname(os.path.abspath(__file__)), "plasmallm-auth-dialog.py"
+            if self.owner_pid == pid:
+                print(
+                    f"[Daemon][Auth] Same-PID reuse (pid={pid}, exe={exe_path!r}, "
+                    f"script={script_path!r}, token_id={token_id}, pending={self.session_pending})"
                 )
-                cmd = [sys.executable, auth_script]
-
-                env = os.environ.copy()
-                env["PLASMALLM_APP_NAME"] = app_name
-                if pid:
-                    env["PLASMALLM_PID"] = pid
-
-                try:
-                    proc = subprocess.Popen(cmd, env=env)
-                    with self.session_lock:
-                        if self.token != sess_token:
-                            try:
-                                proc.terminate()
-                            except Exception:
-                                pass
-                            GLib.idle_add(callback, False, "")
-                            return
-                        self.auth_proc = proc
-                        
-                    res_code = proc.wait(timeout=60.0)
-                    
-                    with self.session_lock:
-                        if self.auth_proc == proc:
-                            self.auth_proc = None
-                        if self.token != sess_token:
-                            GLib.idle_add(callback, False, "")
-                            return
-                            
-                    if res_code != 0:
-                        if res_code == 2:
-                            print(
-                                "[Daemon] Error: Consent dialog failed because PySide6/PyQt6 is not installed on the system."
-                            )
-                        else:
-                            print("[Daemon] User rejected connection request.")
-                        self.last_request_time = time.time()
-                        with self.session_lock:
-                            self.session_pending = False
-                            self.session_active = False
-                        GLib.idle_add(self.SessionStatusChanged, False)
-                        GLib.idle_add(callback, False, "")
-                        return
-                    
-                    if client_token:
-                        print(f"[Daemon] Adding client token '{client_token}' to in-memory whitelist.")
-                        self.whitelist.add(client_token)
-
-                except subprocess.TimeoutExpired:
-                    with self.session_lock:
-                        if self.token != sess_token:
-                            GLib.idle_add(callback, False, "")
-                            return
-                        proc_to_kill = self.auth_proc
-                        if self.auth_proc == proc:
-                            self.auth_proc = None
-                    print("[Daemon] Authorization dialog timed out.")
-                    if proc_to_kill:
-                        try:
-                            proc_to_kill.terminate()
-                            proc_to_kill.wait(timeout=1.0)
-                        except Exception:
-                            try:
-                                proc_to_kill.kill()
-                            except Exception:
-                                pass
-                    self.last_request_time = time.time()
-                    with self.session_lock:
-                        self.session_pending = False
-                        self.session_active = False
-                    GLib.idle_add(self.SessionStatusChanged, False)
-                    GLib.idle_add(callback, False, "")
-                    return
-                except Exception as e:
-                    with self.session_lock:
-                        if self.token != sess_token:
-                            GLib.idle_add(callback, False, "")
-                            return
-                        if self.auth_proc == proc:
-                            self.auth_proc = None
-                    print(f"[Daemon] Failed to execute auth dialog: {e}")
-                    self.last_request_time = time.time()
-                    with self.session_lock:
-                        self.session_pending = False
-                        self.session_active = False
-                    GLib.idle_add(self.SessionStatusChanged, False)
-                    GLib.idle_add(callback, False, "")
-                    return
-
-            with self.session_lock:
-                if self.token != sess_token:
-                    GLib.idle_add(callback, False, "")
-                    return
-            
-            if is_whitelisted:
-                print("[Daemon] Autologin bypass active. Negotiating Wayland portal...")
-            else:
-                print("[Daemon] Authorization approved by user. Negotiating Wayland portal...")
-
-            def start_portal_on_main():
-                with self.session_lock:
-                    if self.token != sess_token:
-                        GLib.idle_add(callback, False, "")
-                        return
-                if self.portal.session_handle and self.portal.stream_id:
-                    on_portal_ready(True)
+                if self.session_pending:
+                    self._pending_start_callbacks.append(callback)
                 else:
-                    self.portal.start(on_portal_ready)
+                    self._resolve_start_callbacks(callbacks, True, self.token, "granted")
+                return
+            if self._challenger and self._challenger.pid == pid:
+                print(
+                    f"[Daemon][Auth] Same-PID challenger join (pid={pid}, exe={exe_path!r}, "
+                    f"script={script_path!r}, token_id={token_id})"
+                )
+                self._challenger.callbacks.append(callback)
+                return
+            retry_after = self._cooldowns.retry_after(identity)
+            if retry_after > 0:
+                print(
+                    f"[Daemon][Auth] Rate-limited (pid={pid}, exe={exe_path!r}, "
+                    f"script={script_path!r}, token_id={token_id}, retry_after_s={retry_after:.2f})"
+                )
+                self._resolve_start_callbacks(
+                    callbacks, False, "", "rate_limited", {"retry_after_s": retry_after}
+                )
+                return
+            if self.token and (not force or self._challenger is not None):
+                print(
+                    f"[Daemon][Auth] Busy (pid={pid}, exe={exe_path!r}, "
+                    f"script={script_path!r}, token_id={token_id}, owner_pid={self.owner_pid})"
+                )
+                self._resolve_start_callbacks(callbacks, False, "", "busy", self._busy_detail())
+                return
+            request = SessionRequest(
+                token=str(uuid.uuid4()), pid=pid, sender=sender, app_name=app_name,
+                identity=identity, client_token=client_token, callbacks=callbacks,
+                expected_owner_token=self.token, replaces_app=self.owner_app_name,
+                replaces_pid=self.owner_pid, exe_path=exe_path,
+                script_path=script_path, exe_deleted=exe_deleted, received_at=received_at,
+            )
+            if self.token:
+                self._challenger = request
+            else:
+                self._set_session_owner(request)
+            whitelisted = not request.expected_owner_token and self._check_whitelist(
+                client_token, exe_path, script_path, exe_deleted, pid=pid
+            )
 
-            GLib.idle_add(start_portal_on_main)
+        if whitelisted:
+            print(
+                f"[Daemon][Auth] Whitelist hit (pid={pid}, exe={exe_path!r}, "
+                f"script={script_path!r}, token_id={token_id}, force={bool(force)})"
+            )
+            self._on_auth_result(request, None)
+        else:
+            print(
+                f"[Daemon][Auth] Consent required (pid={pid}, exe={exe_path!r}, "
+                f"script={script_path!r}, token_id={token_id}, force={bool(force)})"
+            )
+            try:
+                self._auth_threads = [t for t in self._auth_threads if t.is_alive()]
+                thread = threading.Thread(target=self.run_auth_and_negotiate, args=(request,), daemon=True)
+                thread.start()
+                self._auth_threads.append(thread)
+            except RuntimeError as exc:
+                print(f"[Daemon] Could not start consent thread: {exc}")
+                self._on_auth_result(request, "denied")
 
-        def on_portal_ready(ok):
+    def _set_session_owner(self, request):
+        self.session_epoch += 1
+        self.token = request.token
+        self.owner_pid = request.pid
+        self.owner_name = request.sender
+        self.owner_app_name = request.app_name
+        self.session_started_at = 0
+        self.session_active = False
+        self.session_pending = True
+        self._owner_request = request
+        self._pending_start_callbacks = request.callbacks
+
+    def run_auth_and_negotiate(self, request):
+        env = os.environ.copy()
+        env["PLASMALLM_APP_NAME"] = request.app_name
+        env["PLASMALLM_PID"] = request.pid
+        env["PLASMALLM_EXE"] = request.exe_path
+        env["PLASMALLM_SCRIPT"] = request.script_path
+        if request.expected_owner_token:
+            env["PLASMALLM_REPLACES_APP"] = request.replaces_app
+            env["PLASMALLM_REPLACES_PID"] = request.replaces_pid
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "plasmallm-auth-dialog.py")
+
+        proc = None
+        reason = None
+        try:
+            proc = subprocess.Popen([sys.executable, script], env=env)
+            with self.session_lock:
+                current = request is self._owner_request or request is self._challenger
+                if current:
+                    request.auth_proc = proc
+            if not current:
+                self._terminate_process(proc, wait=True)
+                return
+            if proc.wait(timeout=60.0) != 0:
+                reason = "denied"
+        except subprocess.TimeoutExpired:
+            reason = "timeout"
+            self._terminate_process(proc, wait=True)
+        except Exception as exc:
+            print(f"[Daemon] Consent dialog failed: {exc}")
+            reason = "denied"
+            self._terminate_process(proc, wait=True)
+        finally:
+            with self.session_lock:
+                if request.auth_proc is proc:
+                    request.auth_proc = None
+        GLib.idle_add(self._on_auth_result, request, reason)
+
+    def _on_auth_result(self, request, reason):
+        old_procs = ()
+        took_over = False
+        token_id = self._token_id(request.client_token) or "none"
+        with self.session_lock:
+            if request is self._challenger:
+                if reason:
+                    print(
+                        f"[Daemon][Auth] Challenger {reason} (pid={request.pid}, "
+                        f"exe={request.exe_path!r}, script={request.script_path!r}, token_id={token_id})"
+                    )
+                    self._cancel_challenger(reason)
+                    return
+                self._challenger = None
+                if self.token not in ("", request.expected_owner_token):
+                    print(
+                        f"[Daemon][Auth] Challenger lost race (busy) (pid={request.pid}, "
+                        f"exe={request.exe_path!r}, script={request.script_path!r}, token_id={token_id})"
+                    )
+                    self._resolve_start_callbacks(
+                        request.callbacks, False, "", "busy", self._busy_detail()
+                    )
+                    return
+                if self.token:
+                    took_over = True
+                    print(
+                        f"[Daemon][Auth] Takeover approved (pid={request.pid}, "
+                        f"exe={request.exe_path!r}, script={request.script_path!r}, "
+                        f"token_id={token_id}, replaced_pid={self.owner_pid})"
+                    )
+                    old_procs = self._clear_session_owner("superseded")
+                self._set_session_owner(request)
+            elif request is not self._owner_request:
+                return
+
+        if reason:
+            print(
+                f"[Daemon][Auth] Auth {reason} (pid={request.pid}, "
+                f"exe={request.exe_path!r}, script={request.script_path!r}, token_id={token_id})"
+            )
+            self.stop_session_impl(reason=reason)
+            return
+        for proc in old_procs:
+            self._terminate_process(proc)
+        if took_over:
+            self._queue_session_status(False, "superseded")
+        if request.client_token:
+            pid, exe_path, script_path, _, exe_deleted = self.get_caller_info(request.sender)
+            if (pid, exe_path, script_path, exe_deleted) == (
+                request.pid, request.exe_path, request.script_path, request.exe_deleted,
+            ):
+                self._record_whitelist(
+                    request.client_token, exe_path, script_path, exe_deleted, pid=pid
+                )
+            else:
+                print(f"[Daemon][Auth] Caller identity changed during consent (pid={request.pid})")
+        else:
+            print(
+                f"[Daemon][Auth] Authorized without client_token (pid={request.pid}, "
+                f"exe={request.exe_path!r}, script={request.script_path!r})"
+            )
+        self.start_portal_on_main(request)
+
+    def start_portal_on_main(self, request):
+        sess_token = request.token
+
+        def on_portal_ready(ok, reason=""):
             with self.session_lock:
                 if self.token != sess_token:
-                    GLib.idle_add(callback, False, "")
                     return
-                if not ok:
-                    print("[Daemon] Portal session negotiation failed.")
-                    self.last_request_time = time.time()
+                if ok:
+                    self.session_active = True
                     self.session_pending = False
-                    self.session_active = False
-                    self.SessionStatusChanged(False)
-                    GLib.idle_add(callback, False, "")
-                    return
-
-                print("[Daemon] Portal session negotiation succeeded.")
-
-                self.session_active = True
-                self.session_pending = False
-                self.SessionStatusChanged(True)
+                    self.session_started_at = int(time.time())
+                    self._resolve_start_callbacks(
+                        self._pending_start_callbacks, True, sess_token, "granted"
+                    )
+            if not ok:
+                self.stop_session_impl(reason=reason)
+                return
 
             indicator_script = os.path.join(
                 os.path.dirname(os.path.abspath(__file__)), "plasmallm-indicator.py"
             )
             env = os.environ.copy()
-            env["PLASMALLM_APP_NAME"] = app_name
+            env["PLASMALLM_APP_NAME"] = request.app_name
             try:
-                proc = subprocess.Popen(
-                    [sys.executable, indicator_script], env=env
-                )
-                with self.session_lock:
-                    if self.token != sess_token:
-                        try:
-                            proc.terminate()
-                        except Exception:
-                            pass
-                    else:
-                        self.indicator_proc = proc
-                        print("[Daemon] Status indicator overlay spawned.")
-            except Exception as e:
-                print(f"[Daemon] Failed to spawn indicator: {e}")
+                self.indicator_proc = subprocess.Popen([sys.executable, indicator_script], env=env)
+            except OSError as exc:
+                print(f"[Daemon] Failed to spawn indicator: {exc}")
+            self._queue_session_status(True, "started")
 
-            GLib.idle_add(callback, True, self.token)
-
-        auth_thread = threading.Thread(target=run_auth_and_negotiate, daemon=True)
-        auth_thread.start()
+        if self.portal.negotiating:
+            self.portal.attach(on_portal_ready, request.received_at)
+        elif self.portal.session_handle and self.portal.stream_id is not None:
+            on_portal_ready(True)
+        else:
+            self.portal.start(on_portal_ready, request.received_at)
 
     @dbus.service.method(
-        "com.joshuaroman.plasmallm.DesktopDriver", in_signature="", out_signature="b"
+        "com.joshuaroman.plasmallm.DesktopDriver", in_signature="", out_signature="b",
+        sender_keyword="sender",
     )
-    def StopSession(self):
-        print("[D-Bus Method] StopSession called")
+    def StopSession(self, sender=None):
+        pid = self._get_caller_pid(sender)
+        with self.session_lock:
+            challenger = self._challenger
+            owns_session = pid and (
+                pid == self.owner_pid
+                or (self.indicator_proc and pid == str(self.indicator_proc.pid))
+            )
+            session_exists = bool(self.token)
+
+        if challenger and pid == challenger.pid:
+            proc = self._cancel_challenger("stopped")
+            self._terminate_process(proc)
+            return True
+        if not session_exists:
+            return True
+        if not owns_session:
+            # Prevent accidental cross-client stops. Terminate still exits the daemon.
+            print(f"[Daemon] Refusing StopSession from non-owner PID {pid}")
+            return False
         self.stop_session_impl()
         return True
 
-    def stop_session_impl(self, close_portal=False):
-        print("[Daemon] Stopping active session...")
+    def _clear_session_owner(self, reason):
+        request = self._owner_request
+        if request and reason in ("denied", "timeout", "superseded"):
+            self._cooldowns.record(request.identity)
+        self.session_epoch += 1
+        reply_reason = reason if reason in ("denied", "timeout", "superseded", "portal_failed") else "stopped"
+        self._resolve_start_callbacks(self._pending_start_callbacks, False, "", reply_reason)
+        procs = (request.auth_proc if request else None, self.indicator_proc)
+        self._owner_request = None
+        self.indicator_proc = None
+        self.session_active = False
+        self.session_pending = False
+        self.session_started_at = 0
+        self.token = ""
+        self.owner_pid = ""
+        self.owner_name = ""
+        self.owner_app_name = ""
+        self._reset_context_state()
+        return procs
+
+    def _cancel_challenger(self, reason):
         with self.session_lock:
-            was_active = self.session_active or self.session_pending
-            self.session_active = False
-            self.session_pending = False
-            
-            auth_proc = self.auth_proc
-            self.auth_proc = None
-            
-            indicator_proc = self.indicator_proc
-            self.indicator_proc = None
+            request = self._challenger
+            if request is None:
+                return None
+            self._challenger = None
+            if reason in ("denied", "timeout"):
+                self._cooldowns.record(request.identity)
+            self._resolve_start_callbacks(request.callbacks, False, "", reason)
+            return request.auth_proc
 
-            self.token = ""
-            self.owner_pid = ""
-            self.owner_name = ""
+    def _terminate_process(self, proc, wait=False):
+        if proc is None:
+            return
 
-        if auth_proc:
+        def reap():
             try:
-                auth_proc.terminate()
-                auth_proc.wait(timeout=1.0)
-            except Exception:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
                 try:
-                    auth_proc.kill()
-                except Exception:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except (OSError, subprocess.TimeoutExpired):
                     pass
 
-        if indicator_proc:
-            try:
-                indicator_proc.terminate()
-                indicator_proc.wait(timeout=1.0)
-            except Exception:
-                try:
-                    indicator_proc.kill()
-                except Exception:
-                    pass
-
-        if close_portal:
-            self.portal.close()
-        print("[Daemon] Session stopped cleanly.")
-        if was_active:
-            self.SessionStatusChanged(False)
-
-    def _get_active_window_geometry(self) -> Optional[Tuple[float, float, float, float]]:
-        import os
-        import time
-
-        self._temp_windows_data = None
-        js_code = """
-        var w = workspace.activeWindow;
-        if (w && w.normalWindow) {
-            var uuid_str = "";
-            try {
-                uuid_str = w.internalId.toString();
-            } catch(e) {
-                uuid_str = String(w.internalId);
-            }
-            callDBus("com.joshuaroman.plasmallm.DesktopDriver", "/com/joshuaroman/plasmallm/DesktopDriver", "com.joshuaroman.plasmallm.DesktopDriver", "ReceiveWindowsInfo", w.x + "|" + w.y + "|" + w.width + "|" + w.height + "|" + uuid_str);
-        } else {
-            callDBus("com.joshuaroman.plasmallm.DesktopDriver", "/com/joshuaroman/plasmallm/DesktopDriver", "com.joshuaroman.plasmallm.DesktopDriver", "ReceiveWindowsInfo", "none");
-        }
-        """
-
-        script_path = None
         try:
-            with tempfile.NamedTemporaryFile(suffix=".js", mode="w", delete=False) as f:
-                f.write(js_code)
-                script_path = f.name
+            proc.terminate()
+        except OSError:
+            pass
+        if wait:
+            reap()
+        else:
+            self._reap_threads = [t for t in self._reap_threads if t.is_alive()]
+            thread = threading.Thread(target=reap, daemon=True)
+            thread.start()
+            self._reap_threads.append(thread)
 
-            scripting_obj = self.session_bus.get_object('org.kde.KWin', '/Scripting')
-            scripting_iface = dbus.Interface(scripting_obj, 'org.kde.kwin.Scripting')
+    def stop_session_impl(self, close_portal=False, reason="stopped"):
+        with self.session_lock:
+            had_owner = bool(self.token)
+            procs = self._clear_session_owner(reason)
+            if close_portal:
+                procs += (self._cancel_challenger("stopped"),)
 
-            script_id = scripting_iface.loadScript(script_path, "kwin_get_active_window_temp", signature='ss')
+        for proc in procs:
+            self._terminate_process(proc, wait=close_portal)
+        if had_owner:
+            self._queue_session_status(False, reason)
+        if self.portal.negotiating and not close_portal:
+            self.portal.detach()
+        if close_portal:
+            self.portal.close(wait=True)
+            for thread in self._auth_threads + self._reap_threads:
+                thread.join()
+            if self._start_reply_source is not None:
+                GLib.source_remove(self._start_reply_source)
+                self._send_start_replies()
+        if close_portal:
+            self.session_bus.flush()
 
-            script_obj_path = f"/Scripting/Script{script_id}"
-            script_obj = self.session_bus.get_object('org.kde.KWin', script_obj_path)
-            script_iface = dbus.Interface(script_obj, 'org.kde.kwin.Script')
+    def _reset_context_state(self):
+        """Back to the global context.  Never touches KWin, so the GLib main
+        loop (stop_session_impl) can call it."""
+        with self.context_lock:
+            self.operating_context_type = "global"
+            self.operating_context_uuid = None
+            self.operating_context_region = None
+            self.operating_context_geometry = None
+            self.operating_context_fingerprint = None
+            self.operating_context_target = None
+            self.operating_context_generation += 1
 
-            script_iface.run()
+    def _session_changed(self) -> bool:
+        """True if the session this command was authorized under is gone."""
+        with self.session_lock:
+            return self._cmd_epoch is None or self._cmd_epoch != self.session_epoch
 
-            # Wait up to 1.5 seconds for D-Bus call to ReceiveWindowsInfo
-            for _ in range(30):
-                if self._temp_windows_data is not None:
-                    break
-                time.sleep(0.05)
-        except Exception as e:
-            print(f"[Screenshot] KWin active window query failed: {e}")
+    def _session_changed_error(self) -> dict:
+        return {
+            "status": "error",
+            "error_code": "session_changed",
+            "message": "The session that sent this command ended before it could act.",
+        }
+
+    def _run_kwin_script(self, script_name, js_body, timeout=1.5):
+        """Run a throwaway KWin script and return its payload, or None.
+
+        js_body calls __plasmallm_reply(value) exactly once.  The reply comes
+        back through ReceiveWindowsInfo wrapped with this call's req_id, so a
+        late reply from an earlier, timed-out script is ignored instead of
+        being taken for this one.  Must never run on the GLib main loop: the
+        reply is delivered by that loop and waiting for it there would
+        deadlock.
+        """
+        if threading.current_thread() is threading.main_thread():
+            print("[Daemon] Refusing to run a KWin script on the main thread")
             return None
-        finally:
-            if script_path:
-                try:
-                    scripting_iface.unloadScript("kwin_get_active_window_temp")
-                except Exception:
-                    pass
-                if os.path.exists(script_path):
+
+        with self._kwin_lock:
+            request = _KWinRequest()
+            self._kwin_pending = request
+            plugin_name = f"{script_name}_{request.req_id[:12]}"
+            source = (
+                f'var __plasmallm_req_id = {json.dumps(request.req_id)};\n'
+                + KWIN_DBUS_PREAMBLE
+                + js_body
+            )
+            script_path = None
+            scripting_iface = None
+            loaded = False
+            try:
+                with tempfile.NamedTemporaryFile(suffix=".js", mode="w", delete=False) as f:
+                    f.write(source)
+                    script_path = f.name
+
+                scripting_obj = self.session_bus.get_object('org.kde.KWin', '/Scripting')
+                scripting_iface = dbus.Interface(scripting_obj, 'org.kde.kwin.Scripting')
+                script_id = scripting_iface.loadScript(script_path, plugin_name, signature='ss')
+                loaded = True
+
+                script_obj = self.session_bus.get_object('org.kde.KWin', f"/Scripting/Script{script_id}")
+                dbus.Interface(script_obj, 'org.kde.kwin.Script').run()
+
+                if not request.event.wait(timeout):
+                    print(f"[Daemon] KWin script {script_name} gave no reply within {timeout:g}s")
+                    return None
+                return request.payload
+            except Exception as e:
+                print(f"[Daemon] KWin script {script_name} failed: {e}")
+                return None
+            finally:
+                self._kwin_pending = None
+                if loaded and scripting_iface is not None:
+                    try:
+                        scripting_iface.unloadScript(plugin_name)
+                    except Exception:
+                        pass
+                if script_path and os.path.exists(script_path):
                     try:
                         os.remove(script_path)
                     except OSError:
                         pass
 
-        data = self._temp_windows_data
-        self._temp_windows_data = None  # Reset
-
-        if not data or data.strip() == "none":
+    def _get_active_window_geometry(self) -> Optional[Tuple[float, float, float, float]]:
+        js_body = """
+        var w = workspace.activeWindow;
+        if (w && w.normalWindow) {
+            __plasmallm_reply({found: true, x: w.x, y: w.y, width: w.width, height: w.height});
+        } else {
+            __plasmallm_reply({found: false});
+        }
+        """
+        data = self._run_kwin_script("kwin_get_active_window", js_body)
+        if not isinstance(data, dict) or not data.get("found"):
             return None
-
-        parts = data.strip().split("|")
-        if len(parts) >= 4:
-            try:
-                wx = float(parts[0])
-                wy = float(parts[1])
-                ww = float(parts[2])
-                wh = float(parts[3])
-                return (wx, wy, ww, wh)
-            except ValueError:
-                pass
-        return None
+        try:
+            return (
+                float(data["x"]),
+                float(data["y"]),
+                float(data["width"]),
+                float(data["height"]),
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
 
     def _crop_cursor_region(self, img: Image.Image) -> Image.Image:
         curr_x = self.portal.current_x
@@ -1682,8 +2077,9 @@ class PlasmallmDriverService(dbus.service.Object):
 
 
     def _execute_screenshot(
-        self, window="full", draw_target=None, draw_drag=None, preloaded_img=None, save_path=None
+        self, window="full", draw_target=None, draw_drag=None, preloaded_img=None, save_path=None, opts=None
     ) -> dict:
+        opts = opts or parse_capture_options({})
         try:
             if window == "full" and preloaded_img is not None:
                 img = preloaded_img.copy()
@@ -1801,34 +2197,33 @@ class PlasmallmDriverService(dbus.service.Object):
 
                 img = Image.alpha_composite(img, overlay).convert("RGB")
 
-            scale_factor = getattr(self.portal, "scale_factor", 1.0)
-            if scale_factor > 0:
-                dpi_scale_multiplier = 1.0 / scale_factor
-            else:
-                dpi_scale_multiplier = 1.0
+            crop_bounds = None
+            if opts.crop:
+                img, crop_bounds = self._crop_to_context_fraction(img, opts.crop)
 
-            # Apply display scale factor reduction AND an additional 50% reduction for token savings
-            total_scale = dpi_scale_multiplier * 0.5
-            new_w = max(1, int(orig_w * total_scale))
-            new_h = max(1, int(orig_h * total_scale))
+            # Display scale factor reduction plus the requested scale (default 50% for token savings)
+            img = self._resize_for_opts(img, opts)
 
-            img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
-
+            result = {"status": "success", "image_format": opts.fmt}
+            if crop_bounds:
+                result["crop_bounds"] = crop_bounds
             if save_path:
-                if self._save_pil_to_file(img, save_path):
-                    return {"status": "success", "image": save_path}
+                saved = self._save_pil_to_file(img, save_path, opts.fmt, opts.quality_or(95))
+                if saved:
+                    result["image"] = saved
+                    return result
 
-            buffered = io.BytesIO()
-            img.convert("RGB").save(buffered, format="JPEG", quality=95)
-            img_data = base64.b64encode(buffered.getvalue()).decode("utf-8")
-
-            return {"status": "success", "image": img_data}
+            result["image"] = self._pil_to_b64(img, opts.fmt, opts.quality_or(95))
+            return result
         except FileNotFoundError:
             msg = "Screenshot capture failed: 'gst-launch-1.0' binary not found. Please install GStreamer."
             print(f"[Screenshot] Error: {msg}")
             return {"status": "error", "message": msg}
         except Exception as e:
             return {"status": "error", "message": f"Screenshot failed: {str(e)}"}
+
+    def _context_active(self) -> bool:
+        return self.operating_context_type in ("window", "region")
 
     def resolve_normalized_point(self, params: dict, nx_key: str, ny_key: str) -> Tuple[int, int]:
         if nx_key not in params or ny_key not in params:
@@ -1849,11 +2244,15 @@ class PlasmallmDriverService(dbus.service.Object):
                 f"Normalized coordinates {nx_key} and {ny_key} must be between 0 and 1000"
             )
 
-        if self.operating_context_uuid:
-            geom = self._get_operating_context_geometry()
+        if self.operating_context_type == "lost":
+            raise ValueError(
+                "The operating context was lost; call set_operating_context or reset_context."
+            )
+        geom = self._get_operating_context_geometry()
+        if self._context_active():
             if not geom:
                 raise ValueError(
-                    f"Active operating context window (UUID: {self.operating_context_uuid}) was not found."
+                    f"Operating context ({self.operating_context_type}) has no known geometry."
                 )
             wx, wy, ww, wh = geom["x"], geom["y"], geom["width"], geom["height"]
             x = int(wx + (nx / 1000.0) * ww)
@@ -1865,135 +2264,165 @@ class PlasmallmDriverService(dbus.service.Object):
             y = int((ny / 1000.0) * screen_h)
         return x, y
 
-    def _query_kwin_windows(self) -> List[dict]:
-        
-        # Clear previous data
-        self._temp_windows_data = None
-        
-        # Write JS code to temporary file
-        js_code = """
+    # KWin Window properties, in classification order.  popupWindow comes
+    # first: KWin 6 sets it on Wayland xdg_popup surfaces, whose popupMenu
+    # flag is often false.
+    KWIN_WINDOW_TYPES = [
+        ("popupWindow", "popup"),
+        ("normalWindow", "normal"),
+        ("dialog", "dialog"),
+        ("popupMenu", "popupMenu"),
+        ("dropdownMenu", "dropdownMenu"),
+        ("menu", "menu"),
+        ("tooltip", "tooltip"),
+        ("notification", "notification"),
+        ("onScreenDisplay", "onScreenDisplay"),
+        ("dock", "dock"),
+        ("splash", "splash"),
+    ]
+
+    def _kwin_windows_js(self) -> str:
+        type_checks = "\n".join(
+            f'            if (flag(w, {json.dumps(prop)})) return {json.dumps(label)};'
+            for prop, label in self.KWIN_WINDOW_TYPES
+        )
+        return """
+        function flag(w, n) { try { return !!w[n]; } catch (e) { return false; } }
+        function text(w, n) {
+            try {
+                var v = w[n];
+                return (v === undefined || v === null) ? "" : String(v);
+            } catch (e) { return ""; }
+        }
+        function windowType(w) {
+""" + type_checks + """
+            return "other";
+        }
         var windows = workspace.windowList();
         var res = [];
         var activeWin = null;
         try {
             activeWin = workspace.activeWindow;
-        } catch(e) {
-            try {
-                activeWin = workspace.activeClient;
-            } catch(e2) {}
+        } catch (e) {
+            try { activeWin = workspace.activeClient; } catch (e2) {}
         }
         for (var i = 0; i < windows.length; ++i) {
             var w = windows[i];
-            if (w.normalWindow) {
-                var uuid_str = "";
-                try {
-                    uuid_str = w.internalId.toString();
-                } catch(e) {
-                    uuid_str = String(w.internalId);
-                }
-                var isMinimized = w.minimized ? "1" : "0";
-                var isActive = (activeWin && w.internalId === activeWin.internalId) ? "1" : "0";
-                var onCurrentDesktop = "1";
-                try {
-                    if (!w.onAllDesktops) {
-                        if (workspace.currentDesktop && w.desktops) {
-                            onCurrentDesktop = "0";
-                            for (var j = 0; j < w.desktops.length; j++) {
-                                if (w.desktops[j] === workspace.currentDesktop) {
-                                    onCurrentDesktop = "1";
-                                    break;
-                                }
+            var uuid_str = "";
+            try { uuid_str = w.internalId.toString(); } catch (e) { uuid_str = String(w.internalId); }
+            var isActive = false;
+            try { isActive = !!(activeWin && w.internalId === activeWin.internalId); } catch (e) {}
+            var onCurrentDesktop = true;
+            try {
+                if (!w.onAllDesktops) {
+                    if (workspace.currentDesktop && w.desktops) {
+                        onCurrentDesktop = false;
+                        for (var j = 0; j < w.desktops.length; j++) {
+                            if (w.desktops[j] === workspace.currentDesktop) {
+                                onCurrentDesktop = true;
+                                break;
                             }
-                        } else if (w.desktop !== undefined) {
-                            onCurrentDesktop = (w.desktop === workspace.currentDesktop || w.desktop === -1) ? "1" : "0";
                         }
+                    } else if (w.desktop !== undefined) {
+                        onCurrentDesktop = (w.desktop === workspace.currentDesktop || w.desktop === -1);
                     }
-                } catch(e) {}
-                res.push({
-                    title: w.caption,
-                    x: w.x,
-                    y: w.y,
-                    width: w.width,
-                    height: w.height,
-                    uuid: uuid_str,
-                    minimized: isMinimized === "1",
-                    active: isActive === "1",
-                    onCurrentDesktop: onCurrentDesktop === "1"
-                });
-            }
+                }
+            } catch (e) {}
+            var pid = -1;
+            try { pid = Number(w.pid); } catch (e) {}
+            var client = null;
+            try {
+                var cg = w.clientGeometry;
+                if (cg && isFinite(cg.x) && isFinite(cg.y) && isFinite(cg.width) && isFinite(cg.height)) {
+                    client = {x: cg.x, y: cg.y, width: cg.width, height: cg.height};
+                }
+            } catch (e) {}
+            res.push({
+                title: text(w, "caption"),
+                client: client,
+                x: w.x,
+                y: w.y,
+                width: w.width,
+                height: w.height,
+                uuid: uuid_str,
+                normal: flag(w, "normalWindow"),
+                windowType: windowType(w),
+                minimized: flag(w, "minimized"),
+                active: isActive,
+                onCurrentDesktop: onCurrentDesktop,
+                pid: pid,
+                resourceClass: text(w, "resourceClass"),
+                resourceName: text(w, "resourceName")
+            });
         }
-        callDBus("com.joshuaroman.plasmallm.DesktopDriver", "/com/joshuaroman/plasmallm/DesktopDriver", "com.joshuaroman.plasmallm.DesktopDriver", "ReceiveWindowsInfo", JSON.stringify(res));
+        __plasmallm_reply(res);
         """
-        
-        script_path = None
-        script_id = None
-        try:
-            with tempfile.NamedTemporaryFile(suffix=".js", mode="w", delete=False) as f:
-                f.write(js_code)
-                script_path = f.name
-                
-            # Load and run script using our session bus
-            scripting_obj = self.session_bus.get_object('org.kde.KWin', '/Scripting')
-            scripting_iface = dbus.Interface(scripting_obj, 'org.kde.kwin.Scripting')
-            
-            script_id = scripting_iface.loadScript(script_path, "kwin_get_windows_temp", signature='ss')
-            
-            script_obj_path = f"/Scripting/Script{script_id}"
-            script_obj = self.session_bus.get_object('org.kde.KWin', script_obj_path)
-            script_iface = dbus.Interface(script_obj, 'org.kde.kwin.Script')
-            
-            # Run script
-            script_iface.run()
-            
-            # Wait up to 1.5 seconds for D-Bus call to ReceiveWindowsInfo
-            for _ in range(30):
-                if self._temp_windows_data is not None:
-                    break
-                time.sleep(0.05)
-        except Exception as e:
-            print(f"[Daemon] KWin query failed: {e}")
-            return []
-        finally:
-            if script_id is not None:
-                try:
-                    scripting_iface.unloadScript("kwin_get_windows_temp")
-                except Exception:
-                    pass
-            if script_path and os.path.exists(script_path):
-                try:
-                    os.remove(script_path)
-                except OSError:
-                    pass
 
-        if self._temp_windows_data is None:
-            return []
-        
-        windows_list = []
-        screen_w = float(self.portal.width)
-        screen_h = float(self.portal.height)
-        
-        raw_payload = self._temp_windows_data
-        self._temp_windows_data = None  # Clear it
-        try:
-            raw_windows = json.loads(raw_payload)
-        except (TypeError, json.JSONDecodeError) as parse_e:
-            print(f"[Daemon] Warning: failed to parse window payload '{raw_payload[:500]}': {parse_e}")
-            return []
+    def _query_kwin_windows(self) -> Optional[Tuple[List[dict], List[dict]]]:
+        """One KWin round trip.  Returns (normal_windows, all_windows), or None
+        when the query failed (no reply, D-Bus error, unparseable payload).
+
+        None means "unknown", never "no windows".  normal_windows is what the
+        model sees and the only list that gets short ids; all_windows also has
+        popups, menus, docks and so on, for region fingerprints and pid lookup.
+        """
+        raw_windows = self._run_kwin_script("kwin_get_windows", self._kwin_windows_js())
+        if not isinstance(raw_windows, list):
+            return None
+
+        normal_list = []
+        all_list = []
+        screen_w = float(self.portal.width) or 1.0
+        screen_h = float(self.portal.height) or 1.0
 
         for window_data in raw_windows:
             try:
-                title = window_data["title"]
                 wx = float(window_data["x"])
                 wy = float(window_data["y"])
                 ww = float(window_data["width"])
                 wh = float(window_data["height"])
                 uuid_val = window_data["uuid"]
+                if not isinstance(uuid_val, str) or not KWIN_UUID_RE.fullmatch(uuid_val):
+                    raise ValueError("invalid window uuid")
+                if not all(math.isfinite(v) for v in (wx, wy, ww, wh)):
+                    raise ValueError("non-finite geometry")
+                is_normal = bool(window_data.get("normal", False))
+                try:
+                    pid = int(window_data.get("pid", -1))
+                except (TypeError, ValueError):
+                    pid = -1
 
-                is_minimized = window_data.get("minimized", False)
-                is_active = window_data.get("active", False)
-                on_current_desktop = window_data.get("onCurrentDesktop", True)
+                entry = {
+                    "title": window_data.get("title", ""),
+                    "uuid": uuid_val,
+                    "windowType": window_data.get("windowType", "other"),
+                    "minimized": window_data.get("minimized", False),
+                    "active": window_data.get("active", False),
+                    "on_current_desktop": window_data.get("onCurrentDesktop", True),
+                    "pid": pid,
+                    "resource_class": window_data.get("resourceClass", ""),
+                    "resource_name": window_data.get("resourceName", ""),
+                    "geometry": {"x": wx, "y": wy, "width": ww, "height": wh},
+                }
+                # Client-area rectangle (frame minus decorations); internal only,
+                # used to place window-relative AT-SPI extents.  Optional.
+                client = window_data.get("client")
+                if isinstance(client, dict):
+                    try:
+                        cvals = {k: float(client[k]) for k in ("x", "y", "width", "height")}
+                        if all(math.isfinite(v) for v in cvals.values()):
+                            entry["client_geometry"] = cvals
+                    except (KeyError, TypeError, ValueError):
+                        pass
+                all_list.append(entry)
+                if not is_normal:
+                    continue
 
-                # Calculate normalized bounds
+                if uuid_val not in self.window_uuid_map:
+                    w_id = f"w{len(self.window_uuid_map) + 1}"
+                    self.window_uuid_map[uuid_val] = w_id
+                    self.window_id_map[w_id] = uuid_val
+
                 left_nx = max(0, min(1000, int((wx / screen_w) * 1000.0)))
                 right_nx = max(0, min(1000, int(((wx + ww) / screen_w) * 1000.0)))
                 top_ny = max(0, min(1000, int((wy / screen_h) * 1000.0)))
@@ -2001,50 +2430,184 @@ class PlasmallmDriverService(dbus.service.Object):
                 center_nx = max(0, min(1000, int(((wx + ww / 2.0) / screen_w) * 1000.0)))
                 center_ny = max(0, min(1000, int(((wy + wh / 2.0) / screen_h) * 1000.0)))
 
-                if uuid_val not in self.window_uuid_map:
-                    w_id = f"w{len(self.window_uuid_map) + 1}"
-                    self.window_uuid_map[uuid_val] = w_id
-                    self.window_id_map[w_id] = uuid_val
-                simple_uuid = self.window_uuid_map[uuid_val]
-
-                windows_list.append({
-                    "title": title,
-                    "uuid": simple_uuid,
-                    "minimized": is_minimized,
-                    "active": is_active,
-                    "on_current_desktop": on_current_desktop,
-                    "geometry": {
-                        "x": wx,
-                        "y": wy,
-                        "width": ww,
-                        "height": wh
-                    },
-                    "normalized_bounds": {
-                        "left_nx": left_nx,
-                        "right_nx": right_nx,
-                        "top_ny": top_ny,
-                        "bottom_ny": bottom_ny,
-                        "center_nx": center_nx,
-                        "center_ny": center_ny
-                    }
-                })
+                normal_entry = dict(entry)
+                normal_entry.pop("client_geometry", None)  # internal, not model-facing
+                normal_entry["uuid"] = self.window_uuid_map[uuid_val]
+                normal_entry["normalized_bounds"] = {
+                    "left_nx": left_nx,
+                    "right_nx": right_nx,
+                    "top_ny": top_ny,
+                    "bottom_ny": bottom_ny,
+                    "center_nx": center_nx,
+                    "center_ny": center_ny,
+                }
+                normal_list.append(normal_entry)
             except Exception as parse_e:
+                self._query_malformed = True
                 print(f"[Daemon] Warning: failed to parse window record {window_data!r}: {parse_e}")
-                    
-        return windows_list
+
+        return normal_list, all_list
+
+    @staticmethod
+    def _geometry_key(geom):
+        return tuple(int(round(float(geom[k]))) for k in ("x", "y", "width", "height"))
+
+    def _region_fingerprint(self, region_geom, all_windows):
+        """Which visible windows overlap the region, and which one has focus.
+
+        Taken from all_windows: a popup or modal dialog is not a normal window,
+        so the normal-only list could never see the thing that went stale.
+        """
+        rx, ry = region_geom["x"], region_geom["y"]
+        rx2, ry2 = rx + region_geom["width"], ry + region_geom["height"]
+        active = ""
+        overlapping = []
+        for w in all_windows:
+            if w.get("active"):
+                active = w["uuid"]
+            if w.get("minimized") or not w.get("on_current_desktop", True):
+                continue
+            g = w["geometry"]
+            if g["x"] < rx2 and g["x"] + g["width"] > rx and g["y"] < ry2 and g["y"] + g["height"] > ry:
+                overlapping.append((w["uuid"], w.get("windowType", ""), *self._geometry_key(g)))
+        return (active, tuple(sorted(overlapping)))
+
+    def _apply_snapshot(self, snapshot) -> bool:
+        """Fold a successful window list into the operating context.
+
+        Returns True if the context's geometry or fingerprint changed (or the
+        window vanished).  A failed query (None) never reaches here.
+        """
+        normal_list, all_list = snapshot
+        with self.context_lock:
+            ctx = self.operating_context_type
+            changed = False
+            if ctx == "window":
+                match = None
+                for w in all_list:
+                    if w["uuid"] == self.operating_context_uuid:
+                        match = w
+                        break
+                if match is None:
+                    self.operating_context_type = "lost"
+                    self.operating_context_geometry = None
+                    self.operating_context_generation += 1
+                    print("[Daemon] Operating context window is gone; context is now lost.")
+                    return True
+                new_geom = dict(match["geometry"])
+                old_geom = self.operating_context_geometry
+                if old_geom is None or self._geometry_key(old_geom) != self._geometry_key(new_geom):
+                    self.operating_context_geometry = new_geom
+                    self.operating_context_generation += 1
+                    changed = True
+                self.operating_context_target = {
+                    "pid": match["pid"],
+                    "resource_class": match["resource_class"],
+                    "resource_name": match["resource_name"],
+                    "title": match["title"],
+                }
+            elif ctx == "region" and self.operating_context_geometry:
+                fp = self._region_fingerprint(self.operating_context_geometry, all_list)
+                if self.operating_context_fingerprint is None:
+                    # First clean query for this region: it is the baseline,
+                    # not a change.
+                    self.operating_context_fingerprint = fp
+                elif self.operating_context_fingerprint != fp:
+                    self.operating_context_fingerprint = fp
+                    self.operating_context_generation += 1
+                    changed = True
+            return changed
+
+    def _snapshot(self, force: bool = False, post: bool = False):
+        """The window list for this command: (normal, all) or None on failure.
+
+        Cached for the duration of one command so a command never queries KWin
+        twice before it acts.  A failure is remembered in _cmd_query_failed and
+        leaves the context untouched.
+        """
+        if not force and self._cmd_snapshot is not _UNSET:
+            return self._cmd_snapshot
+        self._query_malformed = False
+        result = self._query_kwin_windows()
+        self._cmd_snapshot = result
+        self._cmd_snapshot_is_post = post
+        self._cmd_snapshot_malformed = self._query_malformed
+        if result is None:
+            self._cmd_query_failed = True
+        elif self._query_malformed:
+            # A record we could not read may be the tracked window, so the
+            # list cannot prove anything about the context: unknown, not lost.
+            self._cmd_query_failed = True
+        else:
+            changed = self._apply_snapshot(result)
+            if changed and not post:
+                self._cmd_context_changed = True
+        return result
 
     def _get_operating_context_geometry(self) -> Optional[dict]:
-        if not self.operating_context_uuid:
-            return None
-        wins = self._query_kwin_windows()
-        for w in wins:
-            real_uuid = self.window_id_map.get(w["uuid"])
-            if real_uuid == self.operating_context_uuid:
-                return w["geometry"]
+        """Geometry of the window/region context, as of the last refresh."""
+        with self.context_lock:
+            if not self._context_active() or not self.operating_context_geometry:
+                return None
+            return dict(self.operating_context_geometry)
+
+    def _context_response_fields(self) -> dict:
+        with self.context_lock:
+            simple_id = ""
+            if self.operating_context_type == "window" and self.operating_context_uuid:
+                simple_id = self.window_uuid_map.get(self.operating_context_uuid, "")
+            return {
+                "operating_context_uuid": simple_id,
+                "operating_context_type": self.operating_context_type,
+                "operating_context_geometry": (
+                    dict(self.operating_context_geometry) if self.operating_context_geometry else None
+                ),
+                "operating_context_generation": self.operating_context_generation,
+            }
+
+    def _pointer_guard(self, params: dict) -> Optional[dict]:
+        """Error response if a pointer command must not run, else None."""
+        fields = self._context_response_fields()
+        if self.operating_context_type == "lost":
+            return {
+                "status": "error",
+                "error_code": "context_lost",
+                "message": (
+                    "The operating context window is gone. Call set_operating_context "
+                    "or reset_context before sending pointer commands."
+                ),
+                **fields,
+            }
+        expected = params.get("expected_generation") if params else None
+        if expected is not None:
+            try:
+                mismatch = int(expected) != self.operating_context_generation
+            except (TypeError, ValueError):
+                mismatch = True
+            if mismatch:
+                return {
+                    "status": "error",
+                    "error_code": "stale_context",
+                    "message": (
+                        "The operating context changed since you last looked "
+                        f"(generation is now {self.operating_context_generation}). "
+                        "Get the desktop state again before acting."
+                    ),
+                    **fields,
+                }
+        elif self._cmd_context_changed and params and params.get("strict_context"):
+            return {
+                "status": "error",
+                "error_code": "stale_context",
+                "message": "The operating context geometry changed since the previous command.",
+                **fields,
+            }
         return None
 
     ACCESSIBILITY_TREE_ROLES = [
         "push button",
+        "button",  # at-spi2-core 2.x names PUSH_BUTTON "button"
+        "list item",
         "text",
         "check box",
         "combo box",
@@ -2055,45 +2618,75 @@ class PlasmallmDriverService(dbus.service.Object):
         "page tab",
     ]
 
-    def _get_pruned_accessibility_tree(self) -> List[dict]:
-        target_app_name = None
-        if self.operating_context_uuid:
-            wins = self._query_kwin_windows()
-            for w in wins:
-                real_uuid = self.window_id_map.get(w["uuid"])
-                if real_uuid == self.operating_context_uuid:
-                    target_app_name = w["title"]
-                    break
+    def _get_pruned_accessibility_tree(self, snapshot=None) -> Tuple[List[dict], str]:
+        """Accessibility elements for the current context, as (elements, reason).
 
+        snapshot is the (normal, all) window list the command already fetched,
+        or None when that query failed.  reason is "" when the tree is complete
+        and otherwise says why it is empty or partial.
+        """
         screen_w = self.portal.width
         screen_h = self.portal.height
         if not screen_w or not screen_h:
             print("[A11y] Warning: screen geometry unknown, skipping tree query")
-            return []
+            return [], "screen geometry unknown"
 
-        data = run_a11y_helper(
+        geom = self._get_operating_context_geometry()
+        if geom and (not geom.get("width") or not geom.get("height")):
+            geom = None
+        clip = geom or {"x": 0, "y": 0, "width": screen_w, "height": screen_h}
+
+        target = {}
+        with self.context_lock:
+            if self.operating_context_type == "window" and self.operating_context_target:
+                target = dict(self.operating_context_target)
+
+        candidate_pids = None
+        window_hints = []
+        if snapshot is not None:
+            candidates = set()
+            for w in snapshot[1]:
+                if w["pid"] <= 0:
+                    continue
+                g = w["geometry"]
+                hint = {
+                    "pid": w["pid"],
+                    "title": w["title"],
+                    "x": g["x"], "y": g["y"], "width": g["width"], "height": g["height"],
+                }
+                cg = w.get("client_geometry")
+                if cg:
+                    hint.update(client_x=cg["x"], client_y=cg["y"],
+                                client_width=cg["width"], client_height=cg["height"])
+                window_hints.append(hint)
+                if w["minimized"] or not w["on_current_desktop"]:
+                    continue
+                if (g["x"] < clip["x"] + clip["width"] and g["x"] + g["width"] > clip["x"]
+                        and g["y"] < clip["y"] + clip["height"] and g["y"] + g["height"] > clip["y"]):
+                    candidates.add(w["pid"])
+            candidate_pids = sorted(candidates)
+
+        data, reason = run_a11y_helper(
             "tree",
             {
-                "target_app_name": target_app_name,
+                "target_pid": target.get("pid"),
+                "target_resource_class": target.get("resource_class"),
+                "target_resource_name": target.get("resource_name"),
+                "target_app_name": target.get("title"),
+                "clip_rect": clip,
+                "candidate_pids": candidate_pids,
+                "windows": window_hints,
                 "roles": self.ACCESSIBILITY_TREE_ROLES,
-                "max_depth": 6,
+                "max_depth": 16,
                 "max_children": 50,
             },
             A11Y_TREE_TIMEOUT,
         )
         if not data:
-            return []
+            return [], reason
 
         # The helper reports raw screen pixels; normalisation to the 0-1000
-        # space stays here because it depends on the operating context.  The
-        # context geometry is resolved once instead of once per element - it
-        # costs a KWin script round trip.
-        geom = None
-        if self.operating_context_uuid:
-            geom = self._get_operating_context_geometry()
-        if geom and (not geom.get("width") or not geom.get("height")):
-            geom = None
-
+        # space stays here because it depends on the operating context.
         res = []
         for el in data.get("elements", []):
             try:
@@ -2117,6 +2710,7 @@ class PlasmallmDriverService(dbus.service.Object):
                 res.append({
                     "role": el.get("role", ""),
                     "name": el.get("name", ""),
+                    "pid": el.get("pid"),
                     "bounds": {
                         "left_nx": left_nx,
                         "right_nx": right_nx,
@@ -2128,9 +2722,21 @@ class PlasmallmDriverService(dbus.service.Object):
                 })
             except (KeyError, TypeError, ZeroDivisionError):
                 continue
-        return res
 
-    def _execute_screenshot_grid(self, max_width: int, rows: int, cols: int, preloaded_img: Optional[Image.Image] = None, save_path: Optional[str] = None) -> dict:
+        notes = []
+        skipped = data.get("skipped_targets") or []
+        if skipped:
+            notes.append("skipped unsafe AT-SPI target: " + ", ".join(str(n) for n in skipped))
+        if data.get("warning"):
+            notes.append(str(data["warning"]))
+        if not res and data.get("dropped_outside_clip"):
+            notes.append(
+                f"{data['dropped_outside_clip']} accessibility elements were found "
+                "outside the target bounds"
+            )
+        return res, "; ".join(notes)
+
+    def _execute_screenshot_grid(self, max_width: int, rows: int, cols: int, preloaded_img: Optional[Image.Image] = None, save_path: Optional[str] = None, opts=None) -> dict:
         """
         Capture a full-screen screenshot overlaid with a coordinate ruler grid.
 
@@ -2138,6 +2744,7 @@ class PlasmallmDriverService(dbus.service.Object):
         compatibility but are not used. The grid is drawn at fixed intervals aligned
         to the 0–1000 normalized coordinate system (major ticks at 250/500/750).
         """
+        opts = opts or parse_capture_options({})
         try:
             if preloaded_img is not None:
                 img = preloaded_img.copy()
@@ -2150,15 +2757,9 @@ class PlasmallmDriverService(dbus.service.Object):
                 portal_h = self.portal.height if self.portal.height > 0 else orig_h
                 self.portal.move_mouse(portal_w / 2.0, portal_h / 2.0)
 
-            scale_factor = getattr(self.portal, "scale_factor", 1.0)
-            base_multiplier = 1.0 / scale_factor if scale_factor > 0 else 1.0
-
-            # Apply display scale factor reduction AND an additional 50% reduction for token savings
-            dpi_scale_multiplier = base_multiplier * 0.5
-
-            new_w = max(1, int(orig_w * dpi_scale_multiplier))
-            new_h = max(1, int(orig_h * dpi_scale_multiplier))
-            img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+            # Display scale factor reduction plus the requested scale (default 50% for token savings)
+            img = self._resize_for_opts(img, opts)
+            new_w, new_h = img.size
 
             img = img.convert("RGB")
 
@@ -2252,13 +2853,12 @@ class PlasmallmDriverService(dbus.service.Object):
                     )
 
             if save_path:
-                if self._save_pil_to_file(final_img, save_path):
-                    return {"status": "success", "image": save_path}
+                saved = self._save_pil_to_file(final_img, save_path, opts.fmt, opts.quality_or(95))
+                if saved:
+                    return {"status": "success", "image": saved, "image_format": opts.fmt}
 
-            buffered = io.BytesIO()
-            final_img.convert("RGB").save(buffered, format="JPEG", quality=95)
-            img_data = base64.b64encode(buffered.getvalue()).decode("utf-8")
-            return {"status": "success", "image": img_data}
+            img_data = self._pil_to_b64(final_img, opts.fmt, opts.quality_or(95))
+            return {"status": "success", "image": img_data, "image_format": opts.fmt}
         except FileNotFoundError:
             msg = "Screenshot capture failed: 'gst-launch-1.0' binary not found. Please install GStreamer."
             print(f"[Screenshot] Error: {msg}")
@@ -2281,17 +2881,15 @@ class PlasmallmDriverService(dbus.service.Object):
         preloaded_img: Optional[Image.Image] = None,
         zoom: str = "broad",
         save_path: Optional[str] = None,
+        opts=None,
     ) -> dict:
+        opts = opts or parse_capture_options({})
         try:
             if preloaded_img is not None:
                 img = preloaded_img.copy()
             else:
                 img = self._get_screenshot_image(window="full")
             orig_w, orig_h = img.size
-
-            if hasattr(self, "portal") and self.portal:
-                self.portal.move_mouse(x + w / 2.0, y + h / 2.0)
-
 
             portal_w = self.portal.width if self.portal.width > 0 else orig_w
             portal_h = self.portal.height if self.portal.height > 0 else orig_h
@@ -2303,6 +2901,11 @@ class PlasmallmDriverService(dbus.service.Object):
             ry1 = max(0, min(orig_h, int(y * scale_y_img)))
             rx2 = max(0, min(orig_w, int((x + w) * scale_x_img)))
             ry2 = max(0, min(orig_h, int((y + h) * scale_y_img)))
+            # A crop narrower than one physical pixel still captures that pixel.
+            if w > 0 and rx2 <= rx1 < orig_w:
+                rx2 = rx1 + 1
+            if h > 0 and ry2 <= ry1 < orig_h:
+                ry2 = ry1 + 1
 
             if rx2 <= rx1 or ry2 <= ry1:
                 return {"status": "error", "message": "Invalid crop bounds"}
@@ -2315,7 +2918,15 @@ class PlasmallmDriverService(dbus.service.Object):
             scale_x = 1.0
             scale_y = 1.0
             min_dim = min(crop_w, crop_h)
-            if min_dim > 0 and min_dim < 400:
+            if opts.scale_given or opts.native_dpi:
+                # Size from the original physical crop; the legacy 400 px
+                # minimum canvas would inflate it before the scale applied.
+                resized = self._resize_for_opts(cropped_img, opts)
+                scale_x = float(resized.width) / crop_w
+                scale_y = float(resized.height) / crop_h
+                crop_w, crop_h = resized.size
+                cropped_img = resized
+            elif min_dim > 0 and min_dim < 400:
                 scale = 400.0 / min_dim
                 crop_w_new = int(round(crop_w * scale))
                 crop_h_new = int(round(crop_h * scale))
@@ -2344,7 +2955,7 @@ class PlasmallmDriverService(dbus.service.Object):
                 except Exception:
                     crop_font = ImageFont.load_default()
 
-                geom = self._get_operating_context_geometry() if self.operating_context_uuid else None
+                geom = self._get_operating_context_geometry()
                 if geom:
                     wx, wy, ww, wh = float(geom["x"]), float(geom["y"]), max(1.0, float(geom["width"])), max(1.0, float(geom["height"]))
                     abs_nx_start = ((x - wx) / ww) * 1000.0
@@ -2485,7 +3096,7 @@ class PlasmallmDriverService(dbus.service.Object):
                 cx_rel = int((tx_log * scale_x_img - rx1) * scale_x) + margin
                 cy_rel = int((ty_log * scale_y_img - ry1) * scale_y) + margin
                 # Determine normalized coordinate labels
-                geom = self._get_operating_context_geometry() if self.operating_context_uuid else None
+                geom = self._get_operating_context_geometry()
                 if geom:
                     wx, wy, ww, wh = float(geom["x"]), float(geom["y"]), max(1.0, float(geom["width"])), max(1.0, float(geom["height"]))
                     nx_clicked = int(round(((tx_log - wx) / ww) * 1000.0))
@@ -2629,13 +3240,12 @@ class PlasmallmDriverService(dbus.service.Object):
                 return {"status": "success", "pil_image": cropped_img}
 
             if save_path:
-                if self._save_pil_to_file(cropped_img, save_path):
-                    return {"status": "success", "image": save_path}
+                saved = self._save_pil_to_file(cropped_img, save_path, opts.fmt, opts.quality_or(95))
+                if saved:
+                    return {"status": "success", "image": saved, "image_format": opts.fmt}
 
-            buffered = io.BytesIO()
-            cropped_img.convert("RGB").save(buffered, format="JPEG", quality=95)
-            img_data = base64.b64encode(buffered.getvalue()).decode("utf-8")
-            return {"status": "success", "image": img_data}
+            img_data = self._pil_to_b64(cropped_img, opts.fmt, opts.quality_or(95))
+            return {"status": "success", "image": img_data, "image_format": opts.fmt}
         except FileNotFoundError:
             msg = "Screenshot capture failed: 'gst-launch-1.0' binary not found. Please install GStreamer."
             print(f"[Screenshot] Error: {msg}")
@@ -2656,7 +3266,10 @@ class PlasmallmDriverService(dbus.service.Object):
         draw_grid=True,
         preloaded_img=None,
         zoom="broad",
+        opts=None,
     ):
+        opts = opts or parse_capture_options({})
+        self._last_crop_bounds = None
         if wait_time > 0:
             time.sleep(wait_time)  # Wait for UI rendering/state update
 
@@ -2672,7 +3285,32 @@ class PlasmallmDriverService(dbus.service.Object):
         screen_w = self.portal.width
         screen_h = self.portal.height
 
-        if path is not None and len(path) > 0:
+        if opts.crop:
+            # A caller-supplied crop replaces the automatic click/drag zone.
+            try:
+                (cx, cy, cw, ch), crop_bounds = self._map_context_crop(opts.crop)
+            except ValueError:
+                cw = ch = 0
+            if cw > 0 and ch > 0:
+                res = self._execute_screenshot_region(
+                    cx,
+                    cy,
+                    cw,
+                    ch,
+                    draw_target=draw_target,
+                    draw_target_label=draw_target_label,
+                    draw_drag=draw_drag,
+                    return_pil=return_pil,
+                    draw_cartesian=False,
+                    draw_cartesian_overlay=True,
+                    preloaded_img=preloaded_img,
+                    zoom=zoom,
+                    opts=opts,
+                )
+                if res.get("status") == "success":
+                    self._last_crop_bounds = crop_bounds
+                    return res.get("pil_image") if return_pil else res.get("image")
+        elif path is not None and len(path) > 0:
             # Drag bounding box with padding enclosing all points in the path
             padding = 50
             min_crop = 400  # Minimum crop size so grid labels are never too dense
@@ -2691,7 +3329,7 @@ class PlasmallmDriverService(dbus.service.Object):
             y_min = cy_center - ch_raw / 2
             x_max = cx_center + cw_raw / 2
             y_max = cy_center + ch_raw / 2
-            geom = self._get_operating_context_geometry() if self.operating_context_uuid else None
+            geom = self._get_operating_context_geometry()
             if geom:
                 wx, wy, ww, wh = float(geom["x"]), float(geom["y"]), float(geom["width"]), float(geom["height"])
                 x_min = max(wx, min(wx + ww, x_min))
@@ -2723,6 +3361,7 @@ class PlasmallmDriverService(dbus.service.Object):
                 draw_cartesian_overlay=True,
                 preloaded_img=preloaded_img,
                 zoom=zoom,
+                opts=opts,
             )
             if res.get("status") == "success":
                 return res.get("pil_image") if return_pil else res.get("image")
@@ -2735,7 +3374,7 @@ class PlasmallmDriverService(dbus.service.Object):
             else:
                 box_size = int(0.33 * screen_w)
 
-            geom = self._get_operating_context_geometry() if self.operating_context_uuid else None
+            geom = self._get_operating_context_geometry()
             if geom:
                 wx, wy, ww, wh = int(geom["x"]), int(geom["y"]), int(geom["width"]), int(geom["height"])
                 cx = max(wx, min(wx + ww, int(x - box_size // 2)))
@@ -2767,6 +3406,7 @@ class PlasmallmDriverService(dbus.service.Object):
                 draw_cartesian_overlay=True,
                 preloaded_img=preloaded_img,
                 zoom=zoom,
+                opts=opts,
             )
             if res.get("status") == "success":
                 return res.get("pil_image") if return_pil else res.get("image")
@@ -2777,8 +3417,10 @@ class PlasmallmDriverService(dbus.service.Object):
             draw_target=draw_target,
             draw_drag=draw_drag,
             preloaded_img=preloaded_img,
+            opts=opts,
         )
         if res.get("status") == "success":
+            self._last_crop_bounds = res.get("crop_bounds")
             img_data = res.get("image")
             if return_pil and img_data:
                 return Image.open(io.BytesIO(base64.b64decode(img_data)))
@@ -2786,38 +3428,163 @@ class PlasmallmDriverService(dbus.service.Object):
 
         return None
 
-    def _save_pil_to_file(self, img: Image.Image, filepath: str) -> bool:
-        """Save a PIL image to a specific filepath on disk."""
+    def _capture_meta(self, opts, produced=True, bounds=None) -> dict:
+        """Response fields describing how an image was encoded and cropped.
+        Empty unless an image was produced; crop_bounds is the crop that was
+        really taken (None when the image was not cropped)."""
+        if not produced:
+            return {}
+        meta = {"image_format": opts.fmt}
+        if bounds:
+            meta["crop_bounds"] = dict(bounds)
+        return meta
+
+    def _confirmation_payload(self, img_after, img_full, params, opts) -> dict:
+        """The images list plus capture metadata, which is only attached when
+        an image was actually produced."""
+        images = self._encode_confirmation_pair(
+            img_after, img_full, save_paths=params.get("save_paths") if params else None, opts=opts
+        )
+        return {
+            "images": images,
+            **self._capture_meta(opts, produced=bool(images), bounds=self._last_crop_bounds),
+        }
+
+    def _total_scale(self, opts) -> float:
+        """Resize factor for a physical-pixel capture: logical pixels times opts.scale, or raw physical when native_dpi."""
+        if opts.native_dpi:
+            return opts.scale
+        scale_factor = getattr(self.portal, "scale_factor", 1.0)
+        dpi_scale_multiplier = 1.0 / scale_factor if scale_factor > 0 else 1.0
+        return dpi_scale_multiplier * opts.scale
+
+    def _resize_for_opts(self, img: Image.Image, opts) -> Image.Image:
+        total_scale = self._total_scale(opts)
+        if abs(total_scale - 1.0) < 1e-6:
+            return img
+        w, h = img.size
+        return img.resize(
+            (max(1, int(w * total_scale)), max(1, int(h * total_scale))),
+            Image.Resampling.LANCZOS,
+        )
+
+    def _map_context_crop(self, crop: dict) -> Tuple[Tuple[float, float, float, float], dict]:
+        """Map a context-normalized crop to the visible screen.
+
+        The crop is placed against the ORIGINAL context rectangle (which may
+        hang off the screen), then intersected with the screen.  Returns the
+        visible rectangle in logical screen pixels and the bounds of that
+        rectangle in the same 0-1000 context units the caller used.  Raises
+        ValueError when nothing of the crop is on screen.
+        """
+        geom = self._get_operating_context_geometry()
+        screen_w = float(self.portal.width)
+        screen_h = float(self.portal.height)
+        if geom:
+            bx, by = float(geom["x"]), float(geom["y"])
+            bw, bh = max(1.0, float(geom["width"])), max(1.0, float(geom["height"]))
+        else:
+            bx, by, bw, bh = 0.0, 0.0, max(1.0, screen_w), max(1.0, screen_h)
+        x1 = bx + crop["nx"] / 1000.0 * bw
+        y1 = by + crop["ny"] / 1000.0 * bh
+        x2 = x1 + crop["nw"] / 1000.0 * bw
+        y2 = y1 + crop["nh"] / 1000.0 * bh
+        vx1, vy1 = max(x1, 0.0), max(y1, 0.0)
+        vx2, vy2 = min(x2, screen_w), min(y2, screen_h)
+        if vx2 <= vx1 or vy2 <= vy1:
+            raise ValueError("the crop lies outside the visible screen")
+        bounds = {
+            "nx": round((vx1 - bx) / bw * 1000.0, 3),
+            "ny": round((vy1 - by) / bh * 1000.0, 3),
+            "nw": round((vx2 - vx1) / bw * 1000.0, 3),
+            "nh": round((vy2 - vy1) / bh * 1000.0, 3),
+        }
+        return (vx1, vy1, vx2 - vx1, vy2 - vy1), bounds
+
+    def _validate_capture_crop(self, opts) -> Optional[str]:
+        """Error text if opts.crop cannot produce an image, else None.  Run
+        before an action so a bad crop never follows a real click."""
+        if not opts.crop:
+            return None
         try:
-            os.makedirs(os.path.dirname(filepath), exist_ok=True)
-            img.convert("RGB").save(filepath, format="JPEG", quality=85)
-            return True
+            (_, _, w, h), _bounds = self._map_context_crop(opts.crop)
+        except ValueError as exc:
+            return f"Invalid crop: {exc}"
+        scale_factor = getattr(self.portal, "scale_factor", 1.0) or 1.0
+        if w * scale_factor < 1.0 or h * scale_factor < 1.0:
+            return "Invalid crop: it is smaller than one physical pixel"
+        return None
+
+    def _crop_to_context_fraction(self, img: Image.Image, crop: dict) -> Tuple[Image.Image, dict]:
+        """Crop a full-screen frame to a context-normalized sub-rectangle.
+
+        Returns the cropped image and the crop_bounds actually produced.
+        """
+        (x, y, w, h), bounds = self._map_context_crop(crop)
+        img_w, img_h = img.size
+        sx = img_w / max(1.0, float(self.portal.width))
+        sy = img_h / max(1.0, float(self.portal.height))
+        box = (
+            max(0, min(img_w, int(round(x * sx)))),
+            max(0, min(img_h, int(round(y * sy)))),
+            max(0, min(img_w, int(round((x + w) * sx)))),
+            max(0, min(img_h, int(round((y + h) * sy)))),
+        )
+        if box[2] <= box[0] or box[3] <= box[1]:
+            raise ValueError("crop is empty at this image size")
+        return img.crop(box), bounds
+
+    def _save_pil_to_file(
+        self, img: Image.Image, filepath: str, fmt: str = "jpeg", quality: int = 85
+    ) -> Optional[str]:
+        """Save a PIL image under a safe path; return the path actually written, or None."""
+        try:
+            extra_roots = []
+            if os.environ.get("XDG_DATA_HOME"):
+                extra_roots.append(os.environ["XDG_DATA_HOME"])
+            target = resolve_safe_save_path(filepath, fmt, extra_roots=extra_roots)
+            parent = os.path.dirname(target)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            if fmt == "png":
+                img.save(target, format="PNG")
+            else:
+                img.convert("RGB").save(target, format="JPEG", quality=quality)
+            return target
         except Exception as e:
             print(f"[DesktopDriver] Error saving image directly to {filepath}: {e}")
-            return False
+            return None
 
-    def _pil_to_b64(self, img: Optional[Image.Image]) -> Optional[str]:
-        """Encode a PIL image to a base64 JPEG string."""
+    def _pil_to_b64(
+        self, img: Optional[Image.Image], fmt: str = "jpeg", quality: int = 85
+    ) -> Optional[str]:
+        """Encode a PIL image to a base64 JPEG (or PNG) string."""
         if img is None:
             return None
         buffered = io.BytesIO()
-        img.convert("RGB").save(buffered, format="JPEG", quality=85)
+        if fmt == "png":
+            img.save(buffered, format="PNG")
+        else:
+            img.convert("RGB").save(buffered, format="JPEG", quality=quality)
         return base64.b64encode(buffered.getvalue()).decode("utf-8")
 
     def _encode_confirmation_pair(
-        self, img_before: Optional[Image.Image], img_after: Optional[Image.Image], save_paths: Optional[List[str]] = None
+        self, img_before: Optional[Image.Image], img_after: Optional[Image.Image], save_paths: Optional[List[str]] = None, opts=None
     ) -> List[str]:
         """Return a list of confirmation paths or base64 strings [before, after]."""
+        opts = opts or parse_capture_options({})
+        quality = opts.quality_or(85)
         result = []
         imgs = [img_before, img_after]
         for i, img in enumerate(imgs):
             if img is None:
                 continue
             if save_paths and i < len(save_paths) and save_paths[i]:
-                if self._save_pil_to_file(img, save_paths[i]):
-                    result.append(save_paths[i])
+                saved = self._save_pil_to_file(img, save_paths[i], opts.fmt, quality)
+                if saved:
+                    result.append(saved)
                     continue
-            b = self._pil_to_b64(img)
+            b = self._pil_to_b64(img, opts.fmt, quality)
             if b:
                 result.append(b)
         return result
@@ -2855,9 +3622,11 @@ class PlasmallmDriverService(dbus.service.Object):
         return None
 
     def _encode_confirmation_triple(
-        self, img_before: Optional[Image.Image], img_after: Optional[Image.Image], img_full: Optional[Image.Image], save_paths: Optional[List[str]] = None
+        self, img_before: Optional[Image.Image], img_after: Optional[Image.Image], img_full: Optional[Image.Image], save_paths: Optional[List[str]] = None, opts=None
     ) -> List[str]:
         """Return a list of confirmation paths or base64 strings [before, after, full]."""
+        opts = opts or parse_capture_options({})
+        quality = opts.quality_or(85)
         result = []
         imgs = [img_before, img_after, img_full]
         for i, img in enumerate(imgs):
@@ -2865,13 +3634,152 @@ class PlasmallmDriverService(dbus.service.Object):
                 result.append("")
                 continue
             if save_paths and i < len(save_paths) and save_paths[i]:
-                if self._save_pil_to_file(img, save_paths[i]):
-                    result.append(save_paths[i])
+                saved = self._save_pil_to_file(img, save_paths[i], opts.fmt, quality)
+                if saved:
+                    result.append(saved)
                     continue
-            result.append(self._pil_to_b64(img) or "")
+            result.append(self._pil_to_b64(img, opts.fmt, quality) or "")
         return result
 
+    def _set_operating_context(self, params: dict) -> dict:
+        """Pin the context to a window (uuid) or to a screen region.
+
+        Regions are for things KWin does not list as normal windows: applet
+        popups, menus, panels.  Never auto-reverts: only this method and
+        reset_context leave the "lost" state.
+        """
+        uuid_val = params.get("uuid")
+        region = params.get("region")
+        if not uuid_val and not region:
+            return {"status": "error", "message": "Provide either 'uuid' or 'region' {nx, ny, nw, nh}"}
+        if uuid_val and region:
+            return {"status": "error", "message": "Provide 'uuid' or 'region', not both"}
+
+        snapshot = self._snapshot()
+
+        if uuid_val:
+            if snapshot is None:
+                return {
+                    "status": "error",
+                    "message": "KWin window query failed; operating context left unchanged",
+                    "window_query_failed": True,
+                }
+            match = None
+            for w in snapshot[0]:
+                if w["uuid"] == uuid_val:
+                    match = w
+                    break
+            real_uuid = self.window_id_map.get(uuid_val)
+            if not match or not real_uuid:
+                return {"status": "error", "message": f"Window with UUID {uuid_val} not found"}
+            with self.session_lock, self.context_lock:
+                if self._session_changed():
+                    return self._session_changed_error()
+                self.operating_context_type = "window"
+                self.operating_context_uuid = real_uuid
+                self.operating_context_region = None
+                self.operating_context_geometry = dict(match["geometry"])
+                self.operating_context_fingerprint = None
+                self.operating_context_target = {
+                    "pid": match["pid"],
+                    "resource_class": match["resource_class"],
+                    "resource_name": match["resource_name"],
+                    "title": match["title"],
+                }
+                self.operating_context_generation += 1
+            return {
+                "status": "success",
+                "message": f"Operating context set to window UUID {uuid_val}",
+                **self._context_response_fields(),
+            }
+
+        if not isinstance(region, dict):
+            return {"status": "error", "message": "'region' must be an object {nx, ny, nw, nh}"}
+        try:
+            nx = float(region["nx"])
+            ny = float(region["ny"])
+            nw = float(region["nw"])
+            nh = float(region["nh"])
+        except (KeyError, TypeError, ValueError):
+            return {"status": "error", "message": "'region' needs numeric nx, ny, nw, nh (0-1000)"}
+        nx = max(0.0, min(1000.0, nx))
+        ny = max(0.0, min(1000.0, ny))
+        nw = max(0.0, min(1000.0 - nx, nw))
+        nh = max(0.0, min(1000.0 - ny, nh))
+        screen_w = float(self.portal.width)
+        screen_h = float(self.portal.height)
+        if nw <= 0 or nh <= 0:
+            return {"status": "error", "message": "'region' has no area after clamping to the screen"}
+        if screen_w <= 0 or screen_h <= 0:
+            return {"status": "error", "message": "Screen geometry unknown; cannot set a region context"}
+        geometry = {
+            "x": nx / 1000.0 * screen_w,
+            "y": ny / 1000.0 * screen_h,
+            "width": nw / 1000.0 * screen_w,
+            "height": nh / 1000.0 * screen_h,
+        }
+        with self.session_lock, self.context_lock:
+            if self._session_changed():
+                return self._session_changed_error()
+            self.operating_context_type = "region"
+            self.operating_context_uuid = None
+            self.operating_context_target = None
+            self.operating_context_region = {"nx": nx, "ny": ny, "nw": nw, "nh": nh}
+            self.operating_context_geometry = geometry
+            # Without a clean baseline the fingerprint stays None and the first
+            # good query initializes it (see _apply_snapshot).
+            self.operating_context_fingerprint = (
+                self._region_fingerprint(geometry, snapshot[1])
+                if snapshot is not None and not self._cmd_snapshot_malformed
+                else None
+            )
+            self.operating_context_generation += 1
+        return {
+            "status": "success",
+            "message": "Operating context set to screen region",
+            **self._context_response_fields(),
+        }
+
     def execute_command_impl(self, method, params):
+        """Context-aware entry point: refresh the context, guard pointer
+        commands, then dispatch.  Runs on the worker thread (it may query KWin)."""
+        params = params if isinstance(params, dict) else {}
+        try:
+            if (
+                self._context_active()
+                and method not in ("set_operating_context", "reset_context", "apply_window_action", "read_selection")
+            ):
+                # One KWin query per command, before acting: refreshes the
+                # window/region geometry and detects a lost window.
+                self._snapshot()
+            if method in POINTER_METHODS:
+                refused = self._pointer_guard(params)
+                if refused:
+                    return refused
+            if method in CONFIRMATION_CROP_METHODS:
+                # A crop that cannot produce an image must fail before the
+                # click or keystroke happens, not after.
+                crop_error = self._validate_capture_crop(parse_capture_options(params))
+                if crop_error:
+                    return {"status": "error", "message": crop_error}
+        except Exception as e:
+            return {"status": "error", "message": str(e)}
+
+        res = self._execute_command_dispatch(method, params)
+        if (
+            method in POINTER_METHODS
+            and isinstance(res, dict)
+            and res.get("status") == "success"
+            and self._cmd_context_changed
+        ):
+            res["context_geometry_changed"] = True
+        return res
+
+    def _execute_command_dispatch(self, method, params):
+        # The KWin refresh in execute_command_impl can take a while; a takeover
+        # may have happened meanwhile.  Check again right before acting.
+        if self._session_changed():
+            return self._session_changed_error()
         try:
             if method == "click":
                 if "nx" in params and "ny" in params:
@@ -2881,9 +3789,10 @@ class PlasmallmDriverService(dbus.service.Object):
                 button = int(params.get("button", 1))
                 clicks = int(params.get("clicks", 1))
                 zoom = str(params.get("zoom", "broad")).lower()
+                opts = parse_capture_options(params, default_settle_ms=500)
                 modifiers = params.get("modifiers")
                 res = self.portal.click(x, y, button, clicks, modifiers=modifiers)
-                time.sleep(0.5)
+                time.sleep(opts.settle_ms / 1000.0)
                 img_raw_after = self._capture_raw_screenshot() if res else None
                 crop_x = x if x is not None else (self.portal.current_x if self.portal.current_x is not None else self.portal.width / 2.0)
                 crop_y = y if y is not None else (self.portal.current_y if self.portal.current_y is not None else self.portal.height / 2.0)
@@ -2899,6 +3808,7 @@ class PlasmallmDriverService(dbus.service.Object):
                         draw_grid=True,
                         preloaded_img=img_raw_after,
                         zoom=zoom,
+                        opts=opts,
                     )
                     if res
                     else None
@@ -2907,16 +3817,15 @@ class PlasmallmDriverService(dbus.service.Object):
                 return {
                     "status": "success",
                     "result": res,
-                    "images": self._encode_confirmation_pair(
-                        img_after, img_full, save_paths=params.get("save_paths") if params else None
-                    ),
+                    **self._confirmation_payload(img_after, img_full, params, opts),
                 }
 
             elif method in ("move", "move_mouse"):
                 x, y = self.resolve_normalized_point(params, "nx", "ny")
                 zoom = str(params.get("zoom", "broad")).lower()
+                opts = parse_capture_options(params, default_settle_ms=150)
                 res = self.portal.move_mouse(x, y)
-                time.sleep(0.15)
+                time.sleep(opts.settle_ms / 1000.0)
                 img_raw_after = self._capture_raw_screenshot() if res else None
                 img_after = (
                     self._get_confirmation_crop(
@@ -2930,6 +3839,7 @@ class PlasmallmDriverService(dbus.service.Object):
                         draw_grid=True,
                         preloaded_img=img_raw_after,
                         zoom=zoom,
+                        opts=opts,
                     )
                     if res
                     else None
@@ -2938,9 +3848,7 @@ class PlasmallmDriverService(dbus.service.Object):
                 return {
                     "status": "success",
                     "result": res,
-                    "images": self._encode_confirmation_pair(
-                        img_after, img_full, save_paths=params.get("save_paths") if params else None
-                    ),
+                    **self._confirmation_payload(img_after, img_full, params, opts),
                 }
 
             elif method == "drag":
@@ -2978,10 +3886,11 @@ class PlasmallmDriverService(dbus.service.Object):
                 button = int(params.get("button", 1))
                 interpolation = str(params.get("interpolation", "linear"))
                 zoom = str(params.get("zoom", "broad")).lower()
+                opts = parse_capture_options(params, default_settle_ms=500)
                 modifiers = params.get("modifiers")
 
                 res = self.portal.drag(resolved_path, button, interpolation, modifiers=modifiers)
-                time.sleep(0.5)
+                time.sleep(opts.settle_ms / 1000.0)
                 img_raw_after = self._capture_raw_screenshot() if res else None
                 img_after = (
                     self._get_confirmation_crop(
@@ -2993,6 +3902,7 @@ class PlasmallmDriverService(dbus.service.Object):
                         draw_grid=True,
                         preloaded_img=img_raw_after,
                         zoom=zoom,
+                        opts=opts,
                     )
                     if res
                     else None
@@ -3001,9 +3911,7 @@ class PlasmallmDriverService(dbus.service.Object):
                 return {
                     "status": "success",
                     "result": res,
-                    "images": self._encode_confirmation_pair(
-                        img_after, img_full, save_paths=params.get("save_paths") if params else None
-                    ),
+                    **self._confirmation_payload(img_after, img_full, params, opts),
                 }
 
             elif method == "fill_text":
@@ -3012,6 +3920,7 @@ class PlasmallmDriverService(dbus.service.Object):
                 else:
                     x, y = None, None
                 zoom = str(params.get("zoom", "broad")).lower()
+                opts = parse_capture_options(params, default_settle_ms=500)
 
                 # Emulate Left Click at (x, y) or current pointer position
                 click_res = self.portal.click(x, y, 1)
@@ -3038,7 +3947,7 @@ class PlasmallmDriverService(dbus.service.Object):
                 if not type_res:
                     return {"status": "error", "message": "Failed to input text"}
 
-                time.sleep(0.5)
+                time.sleep(opts.settle_ms / 1000.0)
                 img_raw_after = self._capture_raw_screenshot()
                 crop_x = x if x is not None else (self.portal.current_x if self.portal.current_x is not None else self.portal.width / 2.0)
                 crop_y = y if y is not None else (self.portal.current_y if self.portal.current_y is not None else self.portal.height / 2.0)
@@ -3052,21 +3961,21 @@ class PlasmallmDriverService(dbus.service.Object):
                     draw_grid=True,
                     preloaded_img=img_raw_after,
                     zoom=zoom,
+                    opts=opts,
                 )
                 img_full = None
                 return {
                     "status": "success",
                     "result": True,
-                    "images": self._encode_confirmation_pair(
-                        img_after, img_full, save_paths=params.get("save_paths") if params else None
-                    ),
+                    **self._confirmation_payload(img_after, img_full, params, opts),
                 }
 
             elif method == "input_text":
                 text = str(params.get("text", ""))
                 zoom = str(params.get("zoom", "broad")).lower()
+                opts = parse_capture_options(params, default_settle_ms=500)
                 res = self.portal.input_text(text)
-                time.sleep(0.5)
+                time.sleep(opts.settle_ms / 1000.0)
                 img_raw_after = self._capture_raw_screenshot() if res else None
                 img_after = (
                     self._get_confirmation_crop(
@@ -3077,6 +3986,7 @@ class PlasmallmDriverService(dbus.service.Object):
                         draw_grid=True,
                         preloaded_img=img_raw_after,
                         zoom=zoom,
+                        opts=opts,
                     )
                     if res
                     else None
@@ -3085,16 +3995,15 @@ class PlasmallmDriverService(dbus.service.Object):
                 return {
                     "status": "success",
                     "result": res,
-                    "images": self._encode_confirmation_pair(
-                        img_after, img_full, save_paths=params.get("save_paths") if params else None
-                    ),
+                    **self._confirmation_payload(img_after, img_full, params, opts),
                 }
 
             elif method == "press_key":
                 key = str(params.get("key", ""))
                 zoom = str(params.get("zoom", "broad")).lower()
+                opts = parse_capture_options(params, default_settle_ms=500)
                 res = self.portal.press_key(key)
-                time.sleep(0.5)
+                time.sleep(opts.settle_ms / 1000.0)
                 img_raw_after = self._capture_raw_screenshot() if res else None
                 img_after = (
                     self._get_confirmation_crop(
@@ -3105,6 +4014,7 @@ class PlasmallmDriverService(dbus.service.Object):
                         draw_grid=True,
                         preloaded_img=img_raw_after,
                         zoom=zoom,
+                        opts=opts,
                     )
                     if res
                     else None
@@ -3113,20 +4023,16 @@ class PlasmallmDriverService(dbus.service.Object):
                 return {
                     "status": "success",
                     "result": res,
-                    "images": self._encode_confirmation_pair(
-                        img_after, img_full, save_paths=params.get("save_paths") if params else None
-                    ),
+                    **self._confirmation_payload(img_after, img_full, params, opts),
                 }
 
             elif method == "get_desktop_state":
-                geom = None
-                if self.operating_context_uuid:
-                    geom = self._get_operating_context_geometry()
-                    if not geom:
-                        self.operating_context_uuid = None
-                        print("[Daemon] Active operating context lost. Reverted to global mode.")
-
-                windows_list = self._query_kwin_windows()
+                opts = parse_capture_options(params, default_settle_ms=0)
+                if opts.settle_ms > 0:
+                    time.sleep(opts.settle_ms / 1000.0)
+                snapshot = self._snapshot()
+                windows_list = snapshot[0] if snapshot is not None else []
+                geom = self._get_operating_context_geometry()
                 img = self._get_screenshot_image(window="full")
 
                 try:
@@ -3142,10 +4048,11 @@ class PlasmallmDriverService(dbus.service.Object):
                     except Exception:
                         font = ImageFont.load_default()
 
-                    for win in windows_list:
+                    # Badges are positioned for the full frame, so a crop or draw_badges=false skips them.
+                    for win in (windows_list if opts.draw_badges and not opts.crop else []):
                         if win.get("minimized") or not win.get("on_current_desktop"):
                             continue
-                        if self.operating_context_uuid and win["uuid"] != self.window_uuid_map.get(self.operating_context_uuid, ""):
+                        if self.operating_context_type == "window" and win["uuid"] != self.window_uuid_map.get(self.operating_context_uuid, ""):
                             continue
 
                         geom_win = win.get("geometry")
@@ -3168,7 +4075,13 @@ class PlasmallmDriverService(dbus.service.Object):
                 except Exception as e:
                     print(f"[Daemon] Failed to draw window badges: {e}")
 
-                if self.operating_context_uuid and geom:
+                crop_bounds = None
+                if opts.crop:
+                    # A crop is placed against the original context rectangle,
+                    # so it is mapped from the full frame, not from a clipped
+                    # context image.
+                    img, crop_bounds = self._crop_to_context_fraction(img, opts.crop)
+                elif geom:
                     screen_w = self.portal.width
                     screen_h = self.portal.height
                     img_w, img_h = img.size
@@ -3190,72 +4103,56 @@ class PlasmallmDriverService(dbus.service.Object):
 
                     if x2 > x1 and y2 > y1:
                         img = img.crop((x1, y1, x2, y2))
-                scale_factor = getattr(self.portal, "scale_factor", 1.0)
-                if scale_factor > 0:
-                    dpi_scale_multiplier = 1.0 / scale_factor
-                else:
-                    dpi_scale_multiplier = 1.0
-                total_scale = dpi_scale_multiplier * 0.5
-                
-                orig_w, orig_h = img.size
-                new_w = max(1, int(orig_w * total_scale))
-                new_h = max(1, int(orig_h * total_scale))
-                img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+                img = self._resize_for_opts(img, opts)
 
                 save_path = params.get("save_path") if params else None
                 img_response = ""
                 if save_path:
-                    if self._save_pil_to_file(img, save_path):
-                        img_response = save_path
-                else:
-                    img_response = self._pil_to_b64(img)
+                    saved = self._save_pil_to_file(img, save_path, opts.fmt, opts.quality_or(85))
+                    if saved:
+                        img_response = saved
+                if not img_response:
+                    img_response = self._pil_to_b64(img, opts.fmt, opts.quality_or(85))
 
                 include_tree = bool(params.get("include_tree", True))
                 accessibility_tree = []
+                tree_error = ""
                 if include_tree:
-                    accessibility_tree = self._get_pruned_accessibility_tree()
+                    accessibility_tree, tree_error = self._get_pruned_accessibility_tree(snapshot)
 
-                simple_context_uuid = ""
-                if self.operating_context_uuid:
-                    simple_context_uuid = self.window_uuid_map.get(self.operating_context_uuid, "")
-                return {
+                result = {
                     "status": "success",
                     "image": img_response,
                     "windows": windows_list,
                     "accessibility_tree": accessibility_tree,
-                    "operating_context_uuid": simple_context_uuid
+                    **self._context_response_fields(),
+                    **self._capture_meta(opts, bounds=crop_bounds),
                 }
+                if tree_error:
+                    result["accessibility_tree_error"] = tree_error
+                return result
 
             elif method == "set_operating_context":
-                uuid_val = params.get("uuid")
-                if not uuid_val:
-                    return {"status": "error", "message": "Missing 'uuid' parameter"}
-                geom = None
-                wins = self._query_kwin_windows()
-                for w in wins:
-                    if w["uuid"] == uuid_val:
-                        geom = w["geometry"]
-                        break
-                if not geom:
-                    return {"status": "error", "message": f"Window with UUID {uuid_val} not found"}
-                real_uuid = self.window_id_map.get(uuid_val)
-                if not real_uuid:
-                    return {"status": "error", "message": f"Window mapping not found for {uuid_val}"}
-                self.operating_context_uuid = real_uuid
-                return {"status": "success", "message": f"Operating context set to window UUID {uuid_val}"}
+                return self._set_operating_context(params)
 
             elif method == "reset_context":
-                self.operating_context_uuid = None
+                with self.session_lock:
+                    if self._session_changed():
+                        return self._session_changed_error()
+                    self._reset_context_state()
                 return self.execute_command_impl("get_desktop_state", params)
 
             elif method == "scroll":
                 direction = str(params.get("direction", "down")).lower()
                 amount = int(params.get("amount", 1))
+                opts = parse_capture_options(params, default_settle_ms=0)
                 if "nx" in params and "ny" in params:
                     x, y = self.resolve_normalized_point(params, "nx", "ny")
                     self.portal.move_mouse(x, y)
                     time.sleep(0.1)
                 res = self.portal.scroll(direction, amount)
+                if opts.settle_ms > 0:
+                    time.sleep(opts.settle_ms / 1000.0)
                 return {"status": "success", "result": res}
 
             elif method == "apply_window_action":
@@ -3295,9 +4192,9 @@ class PlasmallmDriverService(dbus.service.Object):
                     except Exception as e:
                         return {"status": "error", "message": f"Invalid move_resize coordinates: {e}"}
 
-                js_code = f"""
+                js_body = f"""
                 var windows = workspace.windowList();
-                var targetUuid = "{target_uuid}";
+                var targetUuid = {json.dumps(target_uuid)};
                 var success = false;
                 var appliedAction = "";
                 var errMsg = "";
@@ -3312,20 +4209,20 @@ class PlasmallmDriverService(dbus.service.Object):
                     if (uuid_str === targetUuid) {{
                         success = true;
                         try {{
-                            if ("{action}" === "minimize") {{
+                            if ({json.dumps(action)} === "minimize") {{
                                 w.minimized = true;
                                 appliedAction = "minimize";
-                            }} else if ("{action}" === "maximize") {{
+                            }} else if ({json.dumps(action)} === "maximize") {{
                                 w.setMaximize(true, true);
                                 appliedAction = "maximize";
-                            }} else if ("{action}" === "restore") {{
+                            }} else if ({json.dumps(action)} === "restore") {{
                                 w.minimized = false;
                                 w.setMaximize(false, false);
                                 appliedAction = "restore";
-                            }} else if ("{action}" === "close") {{
+                            }} else if ({json.dumps(action)} === "close") {{
                                 w.closeWindow();
                                 appliedAction = "close";
-                            }} else if ("{action}" === "move_resize") {{
+                            }} else if ({json.dumps(action)} === "move_resize") {{
                                 {js_geom_assignment}
                                 appliedAction = "move_resize";
                             }}
@@ -3335,65 +4232,24 @@ class PlasmallmDriverService(dbus.service.Object):
                         break;
                     }}
                 }}
-                callDBus("com.joshuaroman.plasmallm.DesktopDriver", "/com/joshuaroman/plasmallm/DesktopDriver", "com.joshuaroman.plasmallm.DesktopDriver", "ReceiveWindowsInfo", JSON.stringify({{ found: success, applied: appliedAction, error: errMsg }}));
+                __plasmallm_reply({{ found: success, applied: appliedAction, error: errMsg }});
                 """
                 
-                self._temp_windows_data = None
-                script_path = None
-                script_id = None
-                try:
-                    with tempfile.NamedTemporaryFile(suffix=".js", mode="w", delete=False) as f:
-                        f.write(js_code)
-                        script_path = f.name
-                        
-                    scripting_obj = self.session_bus.get_object('org.kde.KWin', '/Scripting')
-                    scripting_iface = dbus.Interface(scripting_obj, 'org.kde.kwin.Scripting')
-                    
-                    script_id = scripting_iface.loadScript(script_path, "kwin_window_action_temp", signature='ss')
-                    
-                    script_obj_path = f"/Scripting/Script{script_id}"
-                    script_obj = self.session_bus.get_object('org.kde.KWin', script_obj_path)
-                    script_iface = dbus.Interface(script_obj, 'org.kde.kwin.Script')
-                    
-                    script_iface.run()
-                    
-                    for _ in range(30):
-                        if self._temp_windows_data is not None:
-                            break
-                        time.sleep(0.05)
-                except Exception as e:
-                    return {"status": "error", "message": f"KWin scripting failed: {e}"}
-                finally:
-                    if script_id is not None:
-                        try:
-                            scripting_iface.unloadScript("kwin_window_action_temp")
-                        except Exception:
-                            pass
-                    if script_path and os.path.exists(script_path):
-                        try:
-                            os.remove(script_path)
-                        except OSError:
-                            pass
-
-                if self._temp_windows_data is None:
-                    return {"status": "error", "message": "Failed to apply window action (timeout)"}
-                
-                res_payload = self._temp_windows_data.strip()
-                self._temp_windows_data = None
-
-                try:
-                    res_status = json.loads(res_payload)
-                except (TypeError, json.JSONDecodeError) as parse_e:
-                    return {"status": "error", "message": f"Invalid KWin action response: {parse_e}"}
+                res_status = self._run_kwin_script("kwin_window_action", js_body)
+                if not isinstance(res_status, dict):
+                    return {"status": "error", "message": "Failed to apply window action (no reply from KWin)"}
 
                 if not res_status.get("found", False):
                     return {"status": "error", "message": f"Window not found: {target_uuid}"}
                 if res_status.get("error"):
                     return {"status": "error", "message": res_status["error"]}
 
+                # The window list after the action doubles as windows_summary
+                # and refreshes the operating context (the window may be gone).
+                snapshot = self._snapshot(force=True, post=True)
                 geometry = None
-                if action == "move_resize" and res_status.get("applied") == "move_resize":
-                    for window in self._query_kwin_windows():
+                if snapshot is not None and action == "move_resize" and res_status.get("applied") == "move_resize":
+                    for window in snapshot[0]:
                         if window["uuid"] == target_window_id:
                             geometry = window["geometry"]
                             break
@@ -3407,19 +4263,16 @@ class PlasmallmDriverService(dbus.service.Object):
             elif method == "read_selection":
                 self.portal.press_key("ctrl+c")
                 time.sleep(0.150)
-                text = ""
-                try:
-                    res = subprocess.run(["wl-paste", "-n"], capture_output=True, text=True, timeout=1.0)
-                    if res.returncode == 0:
-                        text = res.stdout
-                    else:
-                        res = subprocess.run(["xclip", "-o", "-selection", "clipboard"], capture_output=True, text=True, timeout=1.0)
+                errors = []
+                for cmd in (["wl-paste", "-n"], ["xclip", "-o", "-selection", "clipboard"]):
+                    try:
+                        res = subprocess.run(cmd, capture_output=True, text=True, timeout=1.0)
                         if res.returncode == 0:
-                            text = res.stdout
-                except Exception as e:
-                    print("[Daemon] Failed to read selection clipboard:", e)
-                
-                return {"status": "success", "text": text}
+                            return {"status": "success", "text": res.stdout}
+                        errors.append(f"{cmd[0]} exited with status {res.returncode}")
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        errors.append(f"{cmd[0]}: {exc}")
+                return {"status": "success", "text": "", "clipboard_error": "; ".join(errors)}
 
             else:
                 return {"status": "error", "message": f"Unknown method: {method}"}
@@ -3433,21 +4286,11 @@ class PlasmallmDriverService(dbus.service.Object):
                 if task is None:
                     break
                 token, payload_json, callback, pid = task
-                if self.session_pending and token == self.token:
-                    print(
-                        "[D-Bus Method] ExecuteCommand: Session pending authorization, waiting in helper thread..."
-                    )
-                    for _ in range(600):
-                        if self.session_active or not self.session_pending:
-                            break
-                        time.sleep(0.1)
-
-                if (
-                    not self.session_active
-                    or token != self.token
-                    or not pid
-                    or pid != self.owner_pid
-                ):
+                # A pending token is private until all start callbacks are granted.
+                with self.session_lock:
+                    authorized = self.session_active and token == self.token and pid and pid == self.owner_pid
+                    epoch = self.session_epoch
+                if not authorized:
                     print(
                         "[D-Bus Method] ExecuteCommand failed: Not authenticated or session inactive"
                     )
@@ -3467,15 +4310,31 @@ class PlasmallmDriverService(dbus.service.Object):
                 params = req.get("params", {})
 
                 with self.command_lock:
+                    self._cmd_epoch = epoch
+                    self._cmd_snapshot_malformed = False
+                    self._cmd_snapshot = _UNSET
+                    self._cmd_snapshot_is_post = False
+                    self._cmd_query_failed = False
+                    self._cmd_context_changed = False
                     res = self.execute_command_impl(method, params)
 
-                if isinstance(res, dict) and res.get("status") == "success":
-                    res["focused_item"] = get_focused_accessibility_element()
-                    simple_context_uuid = ""
-                    if self.operating_context_uuid:
-                        simple_context_uuid = self.window_uuid_map.get(self.operating_context_uuid, "")
-                    res["operating_context_uuid"] = simple_context_uuid
-                    res["windows_summary"] = self._query_kwin_windows()
+                    if isinstance(res, dict) and res.get("status") == "success":
+                        res["focused_item"] = get_focused_accessibility_element()
+                        # The pre-action window list is still right for commands
+                        # that inject no input; after any other command a window
+                        # may have opened, closed or taken focus, so ask again.
+                        # A failed query leaves the context as it was.
+                        reuse = (
+                            self._cmd_snapshot is not _UNSET
+                            and (method in NO_INPUT_METHODS or self._cmd_snapshot_is_post)
+                        )
+                        snapshot = self._cmd_snapshot if reuse else self._snapshot(force=True, post=True)
+                        res.update(self._context_response_fields())
+                        res["windows_summary"] = snapshot[0] if snapshot is not None else []
+                        if self._cmd_query_failed:
+                            res["window_query_failed"] = True
+                    elif isinstance(res, dict) and res.get("status") == "error" and "operating_context_type" not in res:
+                        res.update(self._context_response_fields())
 
                 GLib.idle_add(callback, json.dumps(res))
             except json.JSONDecodeError:
@@ -3499,7 +4358,7 @@ class PlasmallmDriverService(dbus.service.Object):
     )
     def ExecuteCommand(self, token, payload_json, callback, errback, sender=None):
         print(f"[D-Bus Method] ExecuteCommand called (sender: {sender})")
-        _, pid = self.get_caller_info(sender)
+        pid = self._get_caller_pid(sender)
         self.command_queue.put((token, payload_json, callback, pid))
 
 
@@ -3596,6 +4455,9 @@ def main():
     )
     args = parser.parse_args()
 
+    # Foreground runs without `python3 -u` would otherwise hold log lines in a block buffer.
+    sys.stdout.reconfigure(line_buffering=True)
+
     dbus.mainloop.glib.threads_init()
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
     session_bus = dbus.SessionBus()
@@ -3615,7 +4477,7 @@ def main():
     portal_controller = PortalRemoteDesktop(session_bus)
     service = PlasmallmDriverService(portal_controller)
 
-    a11y_probe = run_a11y_helper("probe", {}, A11Y_FOCUS_TIMEOUT)
+    a11y_probe, _probe_reason = run_a11y_helper("probe", {}, A11Y_FOCUS_TIMEOUT)
     if a11y_probe and a11y_probe.get("available"):
         print("[Daemon] AT-SPI: available")
     else:
@@ -3634,8 +4496,7 @@ def main():
     # Ensure the portal session is cleanly closed when systemd sends SIGTERM
     def handle_sigterm(signum, frame):
         print("[Daemon] Received SIGTERM. Shutting down cleanly...")
-        service.stop_session_impl(close_portal=True)
-        loop.quit()
+        GLib.idle_add(loop.quit)
 
     signal.signal(signal.SIGTERM, handle_sigterm)
 
@@ -3644,7 +4505,7 @@ def main():
     except KeyboardInterrupt:
         print("[Daemon] Exiting...")
     finally:
-        service.stop_session_impl(close_portal=True)
+        service.stop_session_impl(close_portal=True, reason="daemon_shutdown")
 
 
 if __name__ == "__main__":
