@@ -38,6 +38,17 @@ class CooldownTracker:
             del self._deadlines[identity]
 
 
+def caller_has_program_file(exe_path, script_path):
+    """Require a reported program path for recognised interpreter executables."""
+    executable = os.path.basename(exe_path)
+    if executable.startswith(("python", "pypy", "ruby", "perl", "php", "lua", "tclsh")) or executable in (
+        "sh", "bash", "dash", "zsh", "fish", "ksh", "csh", "tcsh", "node", "nodejs",
+        "deno", "bun", "java", "gjs", "qjs", "R", "Rscript",
+    ):
+        return os.path.isabs(script_path)
+    return bool(exe_path)
+
+
 def parse_interpreter_script(exe_path, cmdline_parts, cwd):
     """Return a Python script path or module marker from a process command line."""
     executable = os.path.basename(exe_path or "")
@@ -68,8 +79,13 @@ def parse_interpreter_script(exe_path, cmdline_parts, cwd):
                 return ""
             argument = parts[index]
         elif argument.startswith("-"):
+            # Unknown switches may select a command or module or consume an argument.
+            if not all(flag in "bBdEhiIOPqsSuvVx?" for flag in argument[1:]):
+                return ""
             index += 1
             continue
+        if not argument:
+            return ""
         if os.path.isabs(argument):
             return os.path.normpath(argument)
         return os.path.normpath(os.path.join(cwd, argument)) if cwd else ""

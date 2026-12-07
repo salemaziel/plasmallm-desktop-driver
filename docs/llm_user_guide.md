@@ -39,7 +39,7 @@ To optimize token usage and context window efficiency, do not continually reques
 
 ### What each image contains
 - **`get_desktop_state`**: the screenshot has **window ID badges** (`ID: w1`, `ID: w2`, ...) drawn at each visible window's top-left corner. It does **not** have a coordinate grid. Use the badges with the `windows` list (each has `normalized_bounds`) and the `accessibility_tree` (each element has `bounds` including `center_nx` / `center_ny`) to choose coordinates. Badges are left off when `crop` is given or `draw_badges` is `false`.
-- **Confirmation crops** (every input command): a crop around the action point (or around the pointer for `input_text` / `press_key`), captured after the action, with a normalized-coordinate overlay so you can read coordinates off the image. They are crops, not full frames.
+- **Confirmation images**: coordinate-based actions crop around the action and overlay normalized coordinates. `input_text` and `press_key` return a full frame by default. Pass `crop` to capture a specific region.
 - **Context crops**: when a window or region context is set, `get_desktop_state` is cropped to the context, so `0` is its left/top edge and `1000` its right/bottom edge.
 - **Zoom** for confirmation crops: `"precise"` (about 10% of screen width), `"tight"` (20%) or `"broad"` (33%, default).
 
@@ -135,7 +135,7 @@ Staleness guards on pointer commands (`click`, `move_mouse`, `drag`, `fill_text`
 1. **Look Before You Click**: Call `move_mouse` to place the pointer first and inspect the returned crop before clicking.
 2. **Handle Latency & Animations**: Input commands wait `settle_ms` (default 500 ms) before capturing. Raise it for slow UIs.
 3. **Recover from Missed Clicks**: If a click fails to trigger the expected response, check whether the window lost focus. Click the title bar, then retry.
-4. **Immediate Confirmation Images**: Every input command (`click`, `move_mouse`, `drag`, `fill_text`, `input_text`, `press_key`) returns `"images"`: a list with one confirmation crop (base64, or a path if you passed `save_paths`).
+4. **Immediate Confirmation Images**: Every input command (`click`, `move_mouse`, `drag`, `fill_text`, `input_text`, `press_key`) returns `"images"`: a list with one confirmation image on success (base64, or a path if you passed `save_paths`).
 5. **Automatic State Tracking**: All successful commands include `windows_summary`, the operating context fields from 4.3, and `focused_item` (from the accessibility tree). If the window query failed, `windows_summary` is `[]` and `window_query_failed: true` is set; do not read that as "no windows".
 
 ### Workflow-Level Failure Recovery
@@ -386,15 +386,15 @@ A failed start returns a `reason` string (and a JSON `detail`). `plasmallm-cli` 
 
 | Reason | Meaning and what to do |
 |---|---|
-| `denied` | The user clicked Deny, the consent dialog could not open (for example PySide6/PyQt6 missing), or the caller could not be identified. Ask the user; repeating at once is rate limited. |
+| `denied` | The user clicked Deny or cancelled the KDE share prompt, the consent dialog could not open (for example PySide6/PyQt6 missing), or the caller could not be identified. Ask the user; repeating at once is rate limited. |
 | `timeout` | Nobody answered the consent dialog within **60 seconds**. Ask the user to be at the screen, then retry. |
 | `rate_limited` | The same executable and script was denied, timed out or was taken over in the last 5 seconds. `detail.retry_after_s` says how long to wait. |
 | `busy` | Another client owns the session (or one is pending). `detail` has `owner_name`, `owner_pid`, `started` and `pending`. Do not retry in a loop. Retry with `force` only if replacing that client is the intent; the user is then asked to approve the takeover. |
 | `superseded` | While your request was waiting, a forced request from another client was approved and replaced you. |
-| `portal_failed` | The desktop portal (screen sharing and remote input) was refused or did not answer within about 25 seconds. The user may have cancelled the portal prompt. Retry once the user is ready. |
+| `portal_failed` | The desktop portal failed to set up screen sharing or remote input, or a portal step timed out. |
 | `stopped` | The session was stopped (by you, the tray icon, daemon shutdown or your disconnect) before it finished starting. |
 
-Remember the wait: the start call only returns after consent **and** portal setup, so allow up to 90 seconds. A token reuse from a previously approved client (same token, same executable) skips the consent dialog.
+Remember the wait: the start call only returns after consent **and** portal setup, so set the client timeout to at least 90 seconds. A previously approved client with the same token, executable, and reported script can skip the consent dialog when no client owns the session. A forced takeover always requires consent.
 
 ### Who owns the session? (`GetSessionInfo` / `plasmallm-cli info`)
 `plasmallm-cli info` (no authorization needed) prints `{"active", "owner_name", "owner_pid", "started", "token_id"}`. `owner_name` may be filled while `active` is still `false` (consent pending). If your command fails with "Not authenticated or session inactive", call this to find out whether the session ended or someone took it over. The CLI does this for you and reports `error_code: "superseded"` with a `session_info` block.

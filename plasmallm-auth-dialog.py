@@ -213,14 +213,14 @@ class AuthDialog(QWidget):
         lbl_title.setFont(title_font)
         content_layout.addWidget(lbl_title)
 
-        # Caller Application Info — lead with unspoofable /proc/<pid>/exe and script
+        # Caller application info from /proc. The script path is reported in argv.
         caller_lines = []
         if exe_path:
             caller_lines.append(f"<b>Executable:</b> <code>{html.escape(exe_path)}</code>")
         else:
             caller_lines.append("<b>Executable:</b> <i>unavailable</i>")
         if script_path:
-            caller_lines.append(f"<b>Script:</b> <code>{html.escape(script_path)}</code>")
+            caller_lines.append(f"<b>Reported script:</b> <code>{html.escape(script_path)}</code>")
         app_line = f"Reported app: <b>{html.escape(app_name)}</b>"
         if pid:
             app_line += f" (PID: {html.escape(str(pid))})"

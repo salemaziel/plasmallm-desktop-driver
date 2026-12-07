@@ -21,6 +21,7 @@ from plasmallm_driver_helpers import (
     CooldownTracker,
     normalize_region_param,
     parse_capture_options,
+    caller_has_program_file,
     parse_interpreter_script,
     resolve_safe_save_path,
 )
@@ -88,6 +89,24 @@ class ParseInterpreterScriptTests(unittest.TestCase):
             parse_interpreter_script("/usr/bin/python3", ["python3", "-c", "print(1)"], "/work"),
             "command:-c",
         )
+
+    def test_inline_or_unknown_program_cannot_be_remembered(self):
+        for args in (
+            ["-c", "print(1)"],
+            ["-m", "pkg.mod"],
+            ["-ucprint(1)", "argument"],
+            ["-Im", "pkg.mod"],
+            ["-"],
+            [],
+        ):
+            with self.subTest(args=args):
+                exe = "/usr/bin/python3"
+                script = parse_interpreter_script(exe, ["python3", *args], "/work")
+                self.assertFalse(caller_has_program_file(exe, script))
+        self.assertFalse(caller_has_program_file("/usr/bin/bash", ""))
+        self.assertFalse(caller_has_program_file("", "/work/client.py"))
+        self.assertTrue(caller_has_program_file("/usr/bin/python3", "/work/client.py"))
+        self.assertTrue(caller_has_program_file("/usr/bin/plasmashell", ""))
 
     def test_options_with_values_are_skipped(self):
         self.assertEqual(
@@ -604,6 +623,12 @@ class CliHelperTests(unittest.TestCase):
         )
         self.env_patch.start()
         self.addCleanup(self.env_patch.stop)
+
+    def test_false_result_is_failure(self):
+        self.assertFalse(cli._command_succeeded({"status": "success", "result": False}))
+        self.assertFalse(cli._command_succeeded({"status": "error", "result": True}))
+        self.assertTrue(cli._command_succeeded({"status": "success", "result": True}))
+        self.assertTrue(cli._command_succeeded({"status": "success"}))
 
     def test_token_created_with_0600_and_reused(self):
         tok1 = cli.load_or_create_client_token()

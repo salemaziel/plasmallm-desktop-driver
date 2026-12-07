@@ -56,11 +56,18 @@ def load_or_create_client_token(
         return env_token
 
     path = os.path.abspath(os.path.expanduser(token_path or default_token_path()))
-    if os.path.isfile(path):
+
+    def read_token():
         with open(path, "r", encoding="utf-8") as handle:
-            existing = handle.read().strip()
-        if existing:
-            return existing
+            token = handle.read().strip()
+        if not token:
+            raise ValueError(f"Client token file is empty: {path}")
+        return token
+
+    try:
+        return read_token()
+    except FileNotFoundError:
+        pass
 
     parent = os.path.dirname(path)
     os.makedirs(parent, mode=0o700, exist_ok=True)
@@ -68,18 +75,17 @@ def load_or_create_client_token(
     tmp_path = os.path.join(parent, f".client_token.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        os.chmod(tmp_path, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            os.fchmod(handle.fileno(), 0o600)
             handle.write(token + "\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
-    except BaseException:
         try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
+            os.link(tmp_path, path)
+        except FileExistsError:
+            return read_token()
+    finally:
+        os.unlink(tmp_path)
     return token
 
 
@@ -503,6 +509,10 @@ def _safe_session_info(iface: Any) -> Optional[Tuple[Any, ...]]:
         return None
 
 
+def _command_succeeded(response: Dict[str, Any]) -> bool:
+    return response.get("status") == "success" and response.get("result") is not False
+
+
 def _execute_rpc(
     iface: Any,
     token: str,
@@ -561,9 +571,20 @@ def run_cli_session(
     acquired_token = ""
 
     try:
-        accepted, token, reason, detail_json = iface.StartSessionEx(
-            client_token, bool(args.force), timeout=90
-        )
+        from dbus.exceptions import DBusException
+
+        try:
+            accepted, token, reason, detail_json = iface.StartSessionEx(
+                client_token, bool(args.force), timeout=90
+            )
+        except DBusException as exc:
+            if exc.get_dbus_name() not in (
+                "org.freedesktop.DBus.Error.NoReply",
+                "org.freedesktop.DBus.Error.Timeout",
+                "org.freedesktop.DBus.Error.TimedOut",
+            ):
+                raise
+            accepted, token, reason, detail_json = False, "", "timeout", ""
         if not bool(accepted):
             detail: Dict[str, Any] = {}
             if detail_json:
@@ -631,7 +652,7 @@ def run_cli_session(
                         _emit_json(format_takeover_error(_safe_session_info(iface)), out)
                         return EXIT_AUTH_FAILED
                     _emit_json(res, out)
-                    if res.get("status") != "success":
+                    if not _command_succeeded(res):
                         overall_exit = EXIT_ERROR
             finally:
                 if close_stream:
@@ -651,7 +672,7 @@ def run_cli_session(
             _emit_json(format_takeover_error(_safe_session_info(iface)), out)
             return EXIT_AUTH_FAILED
         _emit_json(res, out)
-        return EXIT_OK if res.get("status") == "success" else EXIT_ERROR
+        return EXIT_OK if _command_succeeded(res) else EXIT_ERROR
     finally:
         if acquired_token:
             try:

@@ -69,7 +69,9 @@ install-user:
 	@echo "User installation complete. Scripts will run from $(PWD)."
 
 package-version:
-	@CURRENT_VERSION=$$($(GET_VERSION)); \
+	@set -e; \
+	CURRENT_VERSION=$$($(GET_VERSION)); \
+	test -n "$$CURRENT_VERSION"; \
 	if [ -n "$(VERSION)" ]; then \
 		NEW_VERSION="$(VERSION)"; \
 	elif [ -t 0 ]; then \
@@ -83,7 +85,9 @@ package-version:
 	fi
 
 deb: package-version
-	@CURRENT_VERSION=$$($(GET_VERSION)); \
+	@set -e; \
+	CURRENT_VERSION=$$($(GET_VERSION)); \
+	test -n "$$CURRENT_VERSION"; \
 	DEB_DIR=build/deb/fakeroot; \
 	echo "Building Debian package (version $$CURRENT_VERSION)..."; \
 	rm -rf build/deb; \
@@ -103,16 +107,18 @@ deb: package-version
 	echo "Created build/plasmallm-desktop-driver_$$CURRENT_VERSION\_all.deb"
 
 rpm: package-version
-	@CURRENT_VERSION=$$($(GET_VERSION)); \
-	RPM_DIR=$$(pwd)/build/rpm; \
+	@set -e; \
+	CURRENT_VERSION=$$($(GET_VERSION)); \
+	test -n "$$CURRENT_VERSION"; \
+	RPM_DIR="$(CURDIR)/build/rpm"; \
 	echo "Building RPM package (version $$CURRENT_VERSION)..."; \
 	rm -rf build/rpm; \
-	mkdir -p $$RPM_DIR/{BUILD,RPMS,SOURCES,SPECS,SRPMS}; \
+	mkdir -p "$$RPM_DIR/BUILD" "$$RPM_DIR/RPMS" "$$RPM_DIR/SOURCES" "$$RPM_DIR/SPECS" "$$RPM_DIR/SRPMS"; \
 	TARBALL=plasmallm-desktop-driver-$$CURRENT_VERSION.tar.gz; \
-	tar -czf $$RPM_DIR/SOURCES/$$TARBALL --transform "s|^|plasmallm-desktop-driver-$$CURRENT_VERSION/|" --exclude=build --exclude=.git --exclude=.venv --exclude=.ruff_cache --exclude=__pycache__ --exclude=reference --exclude=.antigravitycli *; \
+	tar -czf "$$RPM_DIR/SOURCES/$$TARBALL" --transform "s|^|plasmallm-desktop-driver-$$CURRENT_VERSION/|" --exclude=build --exclude=.git --exclude=.venv --exclude=.ruff_cache --exclude=__pycache__ --exclude=reference --exclude=.antigravitycli *; \
 	rpmbuild --define "_topdir $$RPM_DIR" -ba $(SPEC_FILE); \
-	cp $$RPM_DIR/RPMS/noarch/*.rpm build/; \
-	cp $$RPM_DIR/SRPMS/*.rpm build/; \
+	cp "$$RPM_DIR"/RPMS/noarch/*.rpm build/; \
+	cp "$$RPM_DIR"/SRPMS/*.rpm build/; \
 	echo "Created RPMs in build/"
 
 clean:

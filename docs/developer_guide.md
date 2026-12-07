@@ -8,7 +8,7 @@ The authoritative list of JSON-RPC methods is the `method == "..."` dispatch in 
 
 ## 1. The Handshake Protocol
 
-Client applications must negotiate a session over D-Bus before they can send commands. The start call is **asynchronous**: the daemon does not reply until the user has answered the consent dialog (or a remembered client was recognised) **and** the Wayland portal session is ready. Allow up to 90 seconds for the reply (60 seconds of consent plus portal negotiation, which has its own 25 second deadline).
+Client applications must negotiate a session over D-Bus before they can send commands. The start call is **asynchronous**: the daemon does not reply until the user has answered the consent dialog (or a remembered client was recognised) **and** the Wayland portal session is ready. Set the client timeout to at least 90 seconds. The consent dialog waits up to 60 seconds. Each noninteractive portal step has a 10-second deadline. The KDE share prompt gets 85 seconds minus the time already spent waiting for the start reply, with a minimum of 30 seconds.
 
 ```mermaid
 sequenceDiagram
@@ -29,7 +29,7 @@ sequenceDiagram
     end
     alt Authorized
         Daemon->>Portal: Negotiate session (reuses an existing one)
-        Portal-->>Daemon: Ready (or failure / ~25 s deadline)
+        Portal-->>Daemon: Ready, cancelled, or failed
         Daemon->>Tray: Show tray indicator
         Daemon-->>Client: Reply (true, token, "granted", detail)
         Daemon-->>Client: Signal SessionStatusChanged(true), SessionStatusChangedEx(true, "started")
@@ -65,18 +65,18 @@ If another client owns the session, `StartSessionEx` with `force = false` is ref
 ### `StartSessionEx` failure reasons
 | Reason | When | `detail` |
 |---|---|---|
-| `denied` | User denied, the dialog could not be launched, or the caller's PID could not be resolved. | `{}` |
+| `denied` | User denied or cancelled the KDE share prompt, the consent dialog could not be launched, or the caller's PID could not be resolved. | `{}` |
 | `timeout` | No answer to the consent dialog within 60 seconds. | `{}` |
 | `rate_limited` | Same executable and script was denied, timed out or superseded within the last 5 seconds. | `{"retry_after_s": <float>}` |
 | `busy` | Another client owns the session, or a takeover is already pending. | `{"owner_name", "owner_pid", "started", "pending"}` |
 | `superseded` | This request was waiting and a forced request from another client was approved. | `{}` |
-| `portal_failed` | The portal was refused or did not answer in time. | `{}` |
+| `portal_failed` | Portal setup failed or a portal step timed out. | `{}` |
 | `stopped` | The session was stopped, or the caller or daemon went away, before the start finished. | `{}` |
 
 Note: `client_disconnected` and `daemon_shutdown` appear only in the status signal; on the start reply they are reported as `stopped`.
 
 ### Client token and whitelist
-The `client_token` is a client-chosen string. After a user approves a caller once, the daemon remembers the pair (SHA-256 of the token, executable path, script path) **in memory only**, and a later start from the same executable and script presenting the same token skips the consent dialog. A different executable or script with the same token, or a deleted executable, is not matched and goes through the dialog (a warning with a short `token_id` is logged, never the token). The memory is cleared when the daemon restarts.
+The `client_token` is a client-chosen string. After a user approves a caller once, the daemon remembers the pair (SHA-256 of the token, executable path, script path) **in memory only**, and a later start with the same executable, script, and token skips consent when no client owns the session. Forced takeover always requires consent. Recognised interpreters need a reported program path to qualify for the whitelist. A different executable or script with the same token, or a deleted executable, is not matched and goes through the dialog (a warning with a short `token_id` is logged, never the token). The memory is cleared when the daemon restarts.
 
 This binding exists so the consent dialog can show which program is asking and so an accidental token reuse by another program does not silently skip the dialog. It is a caller display and logging aid on a single-user session bus, **not a security boundary**: any process running as the same user can read the same bus and the same files.
 
@@ -118,8 +118,8 @@ All communications (the `payload_json` string) use the JSON-RPC shape.
 Every input command returns a confirmation image in `"images"`: `["<base64_image>"]`, or a file path instead of base64 when `save_paths` is given.
 - `move_mouse`, `click`, `fill_text`: crop centered on the target coordinate.
 - `drag`: crop enclosing the path.
-- `input_text`, `press_key`: crop around the pointer.
-- A caller-supplied `crop` replaces the automatic crop. Responses include `image_format`, and `crop_bounds` when `crop` was given.
+- `input_text`, `press_key`: full frame by default.
+- A caller-supplied `crop` selects the region to capture. Responses include `image_format`, and `crop_bounds` when `crop` was given.
 
 #### 1. Move Mouse
 ```json
@@ -324,7 +324,7 @@ Notes:
 - A one-shot subcommand starts its own session and stops it when it exits; each call re-uses the remembered client token, so only the first call from a new token or executable shows the consent dialog. `--batch FILE` / `--batch -` keeps one session for the whole stream. The operating context is reset when a session ends, so a one-shot `plasmallm-cli context ...` has no effect on the next call; use `--batch` (with `set_operating_context` as a line) whenever steps depend on a context.
 - Images go to `$XDG_RUNTIME_DIR/plasmallm-driver` (mode 0700; `--scratch-dir` to change) and responses carry the paths. `--inline-base64` returns base64 instead.
 - `--force` requests a takeover; `--token` / `PLASMALLM_CLIENT_TOKEN` override the token file.
-- Exit codes: 0 ok, 1 command error, 2 usage error, 3 `busy`, 4 `rate_limited`, 5 `denied` / `timeout` / `superseded` / `portal_failed`. When the session is lost mid-run the CLI prints `error_code: "superseded"` with the new owner from `GetSessionInfo` and exits 5.
+- Exit codes: 0 ok, 1 command error or `result: false`, 2 usage error, 3 `busy`, 4 `rate_limited`, 5 `denied` / `timeout` / `superseded` / `portal_failed`. A D-Bus timeout on the start call prints `error_code: "timeout"` and exits 5. When the session is lost mid-run the CLI prints `error_code: "superseded"` with the new owner from `GetSessionInfo` and exits 5.
 - There is no `stop` subcommand; the CLI releases the session itself on exit.
 - Subcommands: `info`, `state`, `reset`, `click`, `move`, `drag`, `type`, `key`, `fill`, `scroll`, `context`, `window`, `read`, `raw <method> [json-params]`.
 

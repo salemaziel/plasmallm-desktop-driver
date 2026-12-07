@@ -30,6 +30,7 @@ from typing import Callable, Dict, List, Optional, Set, Tuple, Union
 
 from plasmallm_driver_helpers import (
     CooldownTracker,
+    caller_has_program_file,
     parse_capture_options,
     parse_interpreter_script,
     resolve_safe_save_path,
@@ -301,15 +302,43 @@ class PortalRemoteDesktop:
         self.pending_callback = None
         self.negotiating = False
         self._negotiation_timeout = None
+        self._portal_request = None
+        self._owner_received_at = None
+        self._waiting_for_share = False
+        self._expected_session_handle = None
         self.current_x = None
         self.current_y = None
 
-    def start(self, on_ready_callback):
+    def start(self, on_ready_callback, received_at):
         self.negotiating = True
         self.pending_callback = on_ready_callback
-        # Leave time for the consent dialog within the client's 90-second deadline.
-        self._negotiation_timeout = GLib.timeout_add_seconds(25, self._on_negotiation_timeout)
+        self._owner_received_at = received_at
         self.create_session()
+
+    def attach(self, on_ready_callback, received_at):
+        self.pending_callback = on_ready_callback
+        self._owner_received_at = received_at
+        self._arm_step_deadline()
+
+    def detach(self):
+        if self._owner_received_at is not None:
+            self.pending_callback = None
+            self._owner_received_at = None
+            self._arm_deadline(10)
+
+    def _arm_step_deadline(self):
+        if self._owner_received_at is not None:
+            seconds = 10
+            if self._waiting_for_share:
+                seconds = max(30, 85 - (time.monotonic() - self._owner_received_at))
+            self._arm_deadline(seconds)
+
+    def _arm_deadline(self, seconds):
+        if self._negotiation_timeout is not None:
+            GLib.source_remove(self._negotiation_timeout)
+        self._negotiation_timeout = GLib.timeout_add(
+            int(seconds * 1000), self._on_negotiation_timeout
+        )
 
     def _on_negotiation_timeout(self):
         self._negotiation_timeout = None
@@ -317,21 +346,26 @@ class PortalRemoteDesktop:
         self.close()
         return False
 
-    def _finish_negotiation(self, ok):
+    def _finish_negotiation(self, ok, reason=""):
         self.negotiating = False
+        self._portal_request = None
+        self._owner_received_at = None
+        self._waiting_for_share = False
         if self._negotiation_timeout is not None:
             GLib.source_remove(self._negotiation_timeout)
             self._negotiation_timeout = None
         callback = self.pending_callback
         self.pending_callback = None
         if callback:
-            callback(ok)
+            callback(ok, reason)
 
-    def _request(self, method, args, path_attr, receiver):
-        negotiation = self._negotiation_timeout
+    def _request(self, method, args, path_attr, receiver, waits_for_share=False):
+        request = self._portal_request = object()
+        self._waiting_for_share = waits_for_share
+        self._arm_step_deadline()
 
         def on_request_path(path):
-            if self._negotiation_timeout != negotiation:
+            if self._portal_request is not request:
                 return
             try:
                 setattr(self, path_attr, path)
@@ -343,7 +377,7 @@ class PortalRemoteDesktop:
                 on_error(exc)
 
         def on_error(exc):
-            if self._negotiation_timeout == negotiation:
+            if self._portal_request is request:
                 print(f"[Portal] Request {path_attr} failed: {exc}")
                 self.close()
 
@@ -353,9 +387,14 @@ class PortalRemoteDesktop:
             on_error(exc)
 
     def create_session(self):
-        token = str(uuid.uuid4()).replace("-", "")
+        token = uuid.uuid4().hex
+        session_token = f"plm_sess_{token}"
+        sender = self.bus.get_unique_name().lstrip(":").replace(".", "_")
+        self._expected_session_handle = (
+            f"/org/freedesktop/portal/desktop/session/{sender}/{session_token}"
+        )
         options = {
-            "session_handle_token": dbus.String(f"plm_sess_{token}", variant_level=1),
+            "session_handle_token": dbus.String(session_token, variant_level=1),
             "handle_token": dbus.String(f"plm_req_{token}", variant_level=1),
         }
 
@@ -378,10 +417,14 @@ class PortalRemoteDesktop:
                 print(
                     f"[Portal] Failed to create session. Response code: {response_code}"
                 )
-                self.close()
+                self.close(reason="denied" if response_code == 1 else "portal_failed")
                 return
 
             self.session_handle = results.get("session_handle")
+            if not self.session_handle:
+                self.close()
+                return
+            self._expected_session_handle = None
             print(f"[Portal] Created session handle: {self.session_handle}")
             self.select_sources()
         except Exception as e:
@@ -415,7 +458,7 @@ class PortalRemoteDesktop:
                 print(
                     f"[Portal] Failed to select sources. Response code: {response_code}"
                 )
-                self.close()
+                self.close(reason="denied" if response_code == 1 else "portal_failed")
                 return
 
             self.select_devices()
@@ -449,7 +492,7 @@ class PortalRemoteDesktop:
                 print(
                     f"[Portal] Failed to select devices. Response code: {response_code}"
                 )
-                self.close()
+                self.close(reason="denied" if response_code == 1 else "portal_failed")
                 return
 
             self.start_session()
@@ -464,6 +507,7 @@ class PortalRemoteDesktop:
         self._request(
             self.remote_desktop.Start, (self.session_handle, "", options),
             "_req_path_start", self.on_start_response,
+            waits_for_share=True,
         )
 
     def on_start_response(self, response_code, results):
@@ -480,7 +524,7 @@ class PortalRemoteDesktop:
                 print(
                     f"[Portal] Failed to start session. Response code: {response_code}"
                 )
-                self.close()
+                self.close(reason="denied" if response_code == 1 else "portal_failed")
                 return
 
             streams = results.get("streams", [])
@@ -522,7 +566,7 @@ class PortalRemoteDesktop:
             )
             self._finish_negotiation(True)
 
-    def close(self, wait=False):
+    def close(self, wait=False, reason="portal_failed"):
         # Clean up any pending request signal receivers to avoid leaks
         for attr, receiver, sig_name, interface in [
             ("_req_path_create", self.on_create_session_response, "Response", "org.freedesktop.portal.Request"),
@@ -543,11 +587,13 @@ class PortalRemoteDesktop:
                     pass
                 setattr(self, attr, None)
 
-        if self.session_handle:
-            print(f"[Portal] Closing portal session: {self.session_handle}")
+        handle = self.session_handle or self._expected_session_handle
+        self.session_handle = self._expected_session_handle = None
+        if handle:
+            print(f"[Portal] Closing portal session: {handle}")
             try:
                 session_obj = self.bus.get_object(
-                    "org.freedesktop.portal.Desktop", self.session_handle
+                    "org.freedesktop.portal.Desktop", handle, introspect=False
                 )
                 session_iface = dbus.Interface(
                     session_obj, "org.freedesktop.portal.Session"
@@ -561,9 +607,8 @@ class PortalRemoteDesktop:
                     )
             except Exception as e:
                 print("[Portal] Error closing portal session:", e)
-            self.session_handle = None
         self.stream_id = None
-        self._finish_negotiation(False)
+        self._finish_negotiation(False, reason)
 
     def _evaluate_bezier_interpolated_path(
         self, start_x, start_y, end_x, end_y, steps=30
@@ -1130,6 +1175,7 @@ class SessionRequest:
     expected_owner_token: str
     replaces_app: str
     replaces_pid: str
+    received_at: float
     exe_path: str = ""
     script_path: str = ""
     exe_deleted: bool = False
@@ -1298,7 +1344,7 @@ class PlasmallmDriverService(dbus.service.Object):
             sys.exit(0)
         return True
 
-    def get_caller_info(self, sender):
+    def _get_caller_pid(self, sender):
         if sender in self._caller_cache:
             return self._caller_cache[sender]
         try:
@@ -1307,8 +1353,14 @@ class PlasmallmDriverService(dbus.service.Object):
             pid = str(int(iface.GetConnectionCredentials(sender)["ProcessID"]))
         except Exception as exc:
             print(f"[Daemon] Could not resolve caller credentials: {exc}")
-            return "", "", "", "Unknown App", False
+            return ""
+        self._caller_cache[sender] = pid
+        return pid
 
+    def get_caller_info(self, sender):
+        pid = self._get_caller_pid(sender)
+        if not pid:
+            return "", "", "", "Unknown App", False
         proc_dir = f"/proc/{pid}"
         exe_path = ""
         exe_deleted = False
@@ -1329,9 +1381,7 @@ class PlasmallmDriverService(dbus.service.Object):
             pass
         script_path = parse_interpreter_script(exe_path, parts, cwd)
         app_name = os.path.basename(script_path or exe_path or (parts[0] if parts else ""))
-        info = (pid, exe_path, script_path, app_name or f"PID {pid}", exe_deleted)
-        self._caller_cache[sender] = info
-        return info
+        return pid, exe_path, script_path, app_name or f"PID {pid}", exe_deleted
 
     @dbus.service.method(
         "com.joshuaroman.plasmallm.DesktopDriver", in_signature="", out_signature="b"
@@ -1374,7 +1424,10 @@ class PlasmallmDriverService(dbus.service.Object):
                     f"(pid={pid}, exe={exe_path!r}, script={script_path!r}, token_id={token_id})"
                 )
                 return False
-            if not exe_path or (exe_path, script_path) not in allowed:
+            if (
+                not caller_has_program_file(exe_path, script_path)
+                or (exe_path, script_path) not in allowed
+            ):
                 print(
                     f"[Daemon][Auth] WARNING: Warm token presented by different caller "
                     f"(pid={pid}, exe={exe_path!r}, script={script_path!r}, token_id={token_id}, "
@@ -1387,7 +1440,7 @@ class PlasmallmDriverService(dbus.service.Object):
         if not client_token:
             return False
         token_id = self._token_id(client_token)
-        if exe_deleted or not exe_path:
+        if exe_deleted or not caller_has_program_file(exe_path, script_path):
             print(
                 f"[Daemon][Auth] Refusing to whitelist caller "
                 f"(exe_deleted={exe_deleted}, pid={pid}, exe={exe_path!r}, "
@@ -1423,8 +1476,15 @@ class PlasmallmDriverService(dbus.service.Object):
             args = (ok, token, reason, json.dumps(detail or {}))
             self._start_replies.extend((callback, args) for callback in callbacks)
             callbacks.clear()
-            if self._start_reply_source is None:
-                self._start_reply_source = GLib.idle_add(self._send_start_replies)
+            self._schedule_start_replies()
+
+    def _schedule_start_replies(self):
+        if self._start_reply_source is None:
+            self._start_reply_source = GLib.idle_add(self._send_start_replies)
+
+    def _queue_session_status(self, active, reason):
+        self._start_replies.append((self._emit_session_status, (active, reason)))
+        self._schedule_start_replies()
 
     def _send_start_replies(self):
         self._start_reply_source = None
@@ -1456,6 +1516,7 @@ class PlasmallmDriverService(dbus.service.Object):
         self._start_session_impl(client_token, force, sender, callback)
 
     def _start_session_impl(self, client_token, force, sender, callback):
+        received_at = time.monotonic()
         callbacks = [callback]
         pid, exe_path, script_path, app_name, exe_deleted = self.get_caller_info(sender)
         token_id = self._token_id(client_token) or "none"
@@ -1505,13 +1566,13 @@ class PlasmallmDriverService(dbus.service.Object):
                 identity=identity, client_token=client_token, callbacks=callbacks,
                 expected_owner_token=self.token, replaces_app=self.owner_app_name,
                 replaces_pid=self.owner_pid, exe_path=exe_path,
-                script_path=script_path, exe_deleted=exe_deleted,
+                script_path=script_path, exe_deleted=exe_deleted, received_at=received_at,
             )
             if self.token:
                 self._challenger = request
             else:
                 self._set_session_owner(request)
-            whitelisted = self._check_whitelist(
+            whitelisted = not request.expected_owner_token and self._check_whitelist(
                 client_token, exe_path, script_path, exe_deleted, pid=pid
             )
 
@@ -1628,15 +1689,17 @@ class PlasmallmDriverService(dbus.service.Object):
         for proc in old_procs:
             self._terminate_process(proc)
         if took_over:
-            self._emit_session_status(False, "superseded")
+            self._queue_session_status(False, "superseded")
         if request.client_token:
-            self._record_whitelist(
-                request.client_token,
-                request.exe_path,
-                request.script_path,
-                request.exe_deleted,
-                pid=request.pid,
-            )
+            pid, exe_path, script_path, _, exe_deleted = self.get_caller_info(request.sender)
+            if (pid, exe_path, script_path, exe_deleted) == (
+                request.pid, request.exe_path, request.script_path, request.exe_deleted,
+            ):
+                self._record_whitelist(
+                    request.client_token, exe_path, script_path, exe_deleted, pid=pid
+                )
+            else:
+                print(f"[Daemon][Auth] Caller identity changed during consent (pid={request.pid})")
         else:
             print(
                 f"[Daemon][Auth] Authorized without client_token (pid={request.pid}, "
@@ -1647,7 +1710,7 @@ class PlasmallmDriverService(dbus.service.Object):
     def start_portal_on_main(self, request):
         sess_token = request.token
 
-        def on_portal_ready(ok):
+        def on_portal_ready(ok, reason=""):
             with self.session_lock:
                 if self.token != sess_token:
                     return
@@ -1659,7 +1722,7 @@ class PlasmallmDriverService(dbus.service.Object):
                         self._pending_start_callbacks, True, sess_token, "granted"
                     )
             if not ok:
-                self.stop_session_impl(reason="portal_failed")
+                self.stop_session_impl(reason=reason)
                 return
 
             indicator_script = os.path.join(
@@ -1671,21 +1734,21 @@ class PlasmallmDriverService(dbus.service.Object):
                 self.indicator_proc = subprocess.Popen([sys.executable, indicator_script], env=env)
             except OSError as exc:
                 print(f"[Daemon] Failed to spawn indicator: {exc}")
-            self._emit_session_status(True, "started")
+            self._queue_session_status(True, "started")
 
         if self.portal.negotiating:
-            self.portal.pending_callback = on_portal_ready
+            self.portal.attach(on_portal_ready, request.received_at)
         elif self.portal.session_handle and self.portal.stream_id is not None:
             on_portal_ready(True)
         else:
-            self.portal.start(on_portal_ready)
+            self.portal.start(on_portal_ready, request.received_at)
 
     @dbus.service.method(
         "com.joshuaroman.plasmallm.DesktopDriver", in_signature="", out_signature="b",
         sender_keyword="sender",
     )
     def StopSession(self, sender=None):
-        pid, *_ = self.get_caller_info(sender)
+        pid = self._get_caller_pid(sender)
         with self.session_lock:
             challenger = self._challenger
             owns_session = pid and (
@@ -1772,6 +1835,10 @@ class PlasmallmDriverService(dbus.service.Object):
 
         for proc in procs:
             self._terminate_process(proc, wait=close_portal)
+        if had_owner:
+            self._queue_session_status(False, reason)
+        if self.portal.negotiating and not close_portal:
+            self.portal.detach()
         if close_portal:
             self.portal.close(wait=True)
             for thread in self._auth_threads + self._reap_threads:
@@ -1779,8 +1846,6 @@ class PlasmallmDriverService(dbus.service.Object):
             if self._start_reply_source is not None:
                 GLib.source_remove(self._start_reply_source)
                 self._send_start_replies()
-        if had_owner:
-            self._emit_session_status(False, reason)
         if close_portal:
             self.session_bus.flush()
 
@@ -4153,7 +4218,7 @@ class PlasmallmDriverService(dbus.service.Object):
     )
     def ExecuteCommand(self, token, payload_json, callback, errback, sender=None):
         print(f"[D-Bus Method] ExecuteCommand called (sender: {sender})")
-        pid, *_ = self.get_caller_info(sender)
+        pid = self._get_caller_pid(sender)
         self.command_queue.put((token, payload_json, callback, pid))
 
 
